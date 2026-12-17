@@ -1,8 +1,6 @@
 # ER
 
-ER counts vertex-labeled subgraph matches on NVIDIA GPUs. It filters candidate vertices on the GPU and searches with a BFS frontier followed by a DFS suffix. It merges equivalent partial matches and counts eligible query leaves without enumerating them.
-
-ER takes simple undirected graphs with integer vertex labels. Queries must be connected and have 1–16 vertices. `Result` is the unsigned 64-bit count of injective, label-preserving mappings that preserve query edges. Extra edges in the data graph are allowed. Symmetric mappings are included.
+The source code of the paper: Eliminating Redundant Computation in GPU-based Subgraph Matching. VLDB'27 under reivew.
 
 ## Build
 
