@@ -1,5 +1,5 @@
-#ifndef ER_QUERY_ERROR_H
-#define ER_QUERY_ERROR_H
+#ifndef R2MATCH_QUERY_ERROR_H
+#define R2MATCH_QUERY_ERROR_H
 
 // A query this build cannot run: too many NLF entries for the filter, or a
 // candidate set too large for the candidate-index type.  It is thrown before
@@ -14,4 +14,4 @@ struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-#endif // ER_QUERY_ERROR_H
+#endif // R2MATCH_QUERY_ERROR_H

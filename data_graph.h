@@ -1,5 +1,5 @@
-#ifndef ER_DATA_GRAPH_H
-#define ER_DATA_GRAPH_H
+#ifndef R2MATCH_DATA_GRAPH_H
+#define R2MATCH_DATA_GRAPH_H
 
 #include "graph.h"
 #include "params.h"

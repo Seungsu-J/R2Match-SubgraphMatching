@@ -1,5 +1,5 @@
-#ifndef ER_ENUMERATION_H
-#define ER_ENUMERATION_H
+#ifndef R2MATCH_ENUMERATION_H
+#define R2MATCH_ENUMERATION_H
 
 #include "params.h"
 #include <cstddef>

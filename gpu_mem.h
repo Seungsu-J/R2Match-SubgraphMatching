@@ -1,5 +1,5 @@
-#ifndef ER_GPU_MEM_H
-#define ER_GPU_MEM_H
+#ifndef R2MATCH_GPU_MEM_H
+#define R2MATCH_GPU_MEM_H
 
 // Device memory of the engine.
 //
@@ -161,4 +161,4 @@ inline Usage usage() {
 
 } // namespace gpu_mem
 
-#endif // ER_GPU_MEM_H
+#endif // R2MATCH_GPU_MEM_H

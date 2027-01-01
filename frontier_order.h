@@ -1,5 +1,5 @@
-#ifndef ER_FRONTIER_ORDER_H
-#define ER_FRONTIER_ORDER_H
+#ifndef R2MATCH_FRONTIER_ORDER_H
+#define R2MATCH_FRONTIER_ORDER_H
 
 #include <vector>
 

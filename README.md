@@ -1,4 +1,4 @@
-# ER
+# R2Match
 
 The source code of the paper: Eliminating Redundant Computation in GPU-based Subgraph Matching. VLDB'27 under reivew.
 
@@ -16,7 +16,7 @@ The default CUDA architecture is `75` (Turing). Set `-DCMAKE_CUDA_ARCHITECTURES`
 ## Run
 
 ```sh
-./build/ER -d data.graph -q query.in
+./build/R2Match -d data.graph -q query.in
 ```
 
 Pass a directory to `-q` to run its `*.in` queries against the same loaded data graph. `--check-filter` compares the GPU candidate sets with the CPU reference. `--no-bench` prints detailed search diagnostics. The default `ALGO_MS total` covers query preparation and search. Graph loading, indexing, and CUDA setup have separate timings.
@@ -45,11 +45,11 @@ v 1 1 1
 e 0 1
 EOF
 
-./build/ER -d data.graph -q query.in
+./build/R2Match -d data.graph -q query.in
 ```
 
 Expected count: `Result: 6`.
 
 ## License
 
-ER is distributed under the [MIT License](LICENSE). The DFS scheduler includes code adapted from [gMatch](https://github.com/SJTU-Liquid/gMatch). Its copyright notice is included in the license file.
+R2Match is distributed under the [MIT License](LICENSE). The DFS scheduler includes code adapted from [gMatch](https://github.com/SJTU-Liquid/gMatch). Its copyright notice is included in the license file.

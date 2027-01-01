@@ -1,5 +1,5 @@
-#ifndef ER_FILTER_H
-#define ER_FILTER_H
+#ifndef R2MATCH_FILTER_H
+#define R2MATCH_FILTER_H
 
 #include "data_graph.h"
 #include "graph.h"

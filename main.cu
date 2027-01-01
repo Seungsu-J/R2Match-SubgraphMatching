@@ -25,7 +25,7 @@
 #include "query_error.h"
 #include "suffix.h"
 
-// ER, final engine.
+// R2Match, final engine.
 //
 // Pipeline: candidate filtering and candidate-graph construction, a
 // level-synchronous vertex-at-a-time BFS prefix whose frontier is deduplicated
@@ -965,7 +965,7 @@ static int run_query(const Options &opt, const std::string &query_path,
       ensure_dedup_out(n_in, 1);
       if (bench)
         algo_bench::search_cpu_ms += algo_bench::since_ms(alloc_t0);
-      er_dedup_fill_ones(d_dedup_w[slot], n_in);
+      r2match_dedup_fill_ones(d_dedup_w[slot], n_in);
       out_weights = d_dedup_w[slot];
       printf("WEIGHT_TEST pos=%d n=%d\n", at, n_in);
       return;
@@ -978,7 +978,7 @@ static int run_query(const Options &opt, const std::string &query_path,
       algo_bench::search_cpu_ms += algo_bench::since_ms(alloc_t0);
     float dms = 0.0f;
     const int u = (width <= dedup_max_fields)
-                      ? er_dedup_apply(partials, nullptr, n_in, at, km,
+                      ? r2match_dedup_apply(partials, nullptr, n_in, at, km,
                                          d_dedup_rows[slot], d_dedup_w[slot],
                                          dedup_ws, dedup_field_bits, &dms,
                                          retain, cur_history, CG_GPU)
@@ -1013,7 +1013,7 @@ static int run_query(const Options &opt, const std::string &query_path,
     float dms = 0.0f;
     const int slot = dedup_slot ^ 1;
     const int u = (width <= dedup_max_fields)
-                      ? er_dedup_apply(in_rows, in_w, in_count, at, km,
+                      ? r2match_dedup_apply(in_rows, in_w, in_count, at, km,
                                          d_dedup_rows[slot], d_dedup_w[slot],
                                          dedup_ws, dedup_field_bits, &dms,
                                          retain, cur_history, CG_GPU)
@@ -1306,12 +1306,12 @@ static int run_query(const Options &opt, const std::string &query_path,
         result = 0;
       } else {
         result = symmetric
-                     ? er_launch_suffix_dfs_sym(CG_GPU, *suffix_Q, hp, used,
+                     ? r2match_launch_suffix_dfs_sym(CG_GPU, *suffix_Q, hp, used,
                                                   pos, label_mask, backward_mask,
                                                   suffix_order, sort_prefix,
                                                   dfs_stride, agg, hw,
                                                   !opt.no_binary_reuse, cur_history)
-                     : er_launch_suffix_dfs(CG_GPU, *suffix_Q, hp, used, pos,
+                     : r2match_launch_suffix_dfs(CG_GPU, *suffix_Q, hp, used, pos,
                                               label_mask, backward_mask,
                                               sort_prefix, dfs_stride, agg, hw,
                                               !opt.no_binary_reuse, cur_history);
@@ -1353,7 +1353,7 @@ static int run_query(const Options &opt, const std::string &query_path,
       const bool final_fold = pos + m == n;
       cudaCheck(cudaMemset(d_count, 0, sizeof(int)));
       cudaEventRecord(e0);
-      er_launch_fold(CG_GPU, fp, cur_rows, cur_w, count, len,
+      r2match_launch_fold(CG_GPU, fp, cur_rows, cur_w, count, len,
                        d_buf[(level + 1) % 2], d_wbuf[(level + 1) % 2], d_count,
                        cap, blocks, final_fold ? 1 : 0, d_match, cur_history,
                        folded);
@@ -1412,7 +1412,7 @@ static int run_query(const Options &opt, const std::string &query_path,
       // The last enumerated position and the run behind it in one kernel.
       const FoldPlan fp = fold_plan(end_run, n - end_run);
       cudaEventRecord(e0);
-      er_launch_front(CG_GPU, lm, fp, cur_rows, cur_w, count, len, blocks,
+      r2match_launch_front(CG_GPU, lm, fp, cur_rows, cur_w, count, len, blocks,
                         d_match, symmetric ? d_partial_order : nullptr,
                         cur_history);
       cudaCheck(cudaGetLastError());
@@ -1439,7 +1439,7 @@ static int run_query(const Options &opt, const std::string &query_path,
                           : nullptr;
     cudaCheck(cudaMemset(d_count, 0, sizeof(int)));
     cudaEventRecord(e0);
-    er_launch_level(
+    r2match_launch_level(
         CG_GPU, lm, cur_rows, cur_w, count, len, d_buf[(level + 1) % 2],
         dedup_levels ? d_wbuf[(level + 1) % 2] : nullptr, d_count, out_len, cap,
         blocks, last ? 1 : 0, d_match, symmetric ? d_partial_order : nullptr,
@@ -1498,11 +1498,11 @@ static int run_query(const Options &opt, const std::string &query_path,
           result = 0;
         } else {
           result = symmetric
-                       ? er_launch_suffix_dfs_sym(
+                       ? r2match_launch_suffix_dfs_sym(
                              CG_GPU, *suffix_Q, hp, used, len, label_mask,
                              backward_mask, suffix_order, sort_prefix, dfs_stride,
                              agg, hw, !opt.no_binary_reuse, cur_history)
-                       : er_launch_suffix_dfs(CG_GPU, *suffix_Q, hp, used, len,
+                       : r2match_launch_suffix_dfs(CG_GPU, *suffix_Q, hp, used, len,
                                                 label_mask, backward_mask,
                                                 sort_prefix, dfs_stride, agg, hw,
                                                 !opt.no_binary_reuse, cur_history);
@@ -1532,11 +1532,11 @@ static int run_query(const Options &opt, const std::string &query_path,
       unsigned km = dedup_mask(out_len, false);
       unsigned ka = dedup_mask(out_len, true);
       float pms = 0.0f;
-      unsigned long long u = er_dedup_probe(
+      unsigned long long u = r2match_dedup_probe(
           d_buf[(level + 1) % 2], out_count, out_len, km, dedup_field_bits,
           d_dedup_keys, d_dedup_scratch, &pms);
       float ams = 0.0f;
-      unsigned long long ua = er_dedup_probe(
+      unsigned long long ua = r2match_dedup_probe(
           d_buf[(level + 1) % 2], out_count, out_len, ka, dedup_field_bits,
           d_dedup_keys, d_dedup_scratch, &ams);
       printf("DEDUP pos=%d n=%d width=%d mask=%x U=%llu R=%.3f ms=%.3f "
@@ -1608,7 +1608,7 @@ int main(int argc, char **argv) {
 #else
     constexpr int dfs_agg_index = 0;
 #endif
-    printf("ER_BUILD dfs_agg_index=%d candidate_bits=%zu online_ablation_order=1\n", dfs_agg_index,
+    printf("R2MATCH_BUILD dfs_agg_index=%d candidate_bits=%zu online_ablation_order=1\n", dfs_agg_index,
            sizeof(CandLen_t) * 8);
     return 0;
   }
