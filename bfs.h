@@ -1,5 +1,5 @@
-#ifndef VESM_BFS_H
-#define VESM_BFS_H
+#ifndef ER_BFS_H
+#define ER_BFS_H
 
 #include "candidate.h"
 #include "enumeration.h"
@@ -8,12 +8,12 @@
 // (vertex-at-a-time).  Query vertices are renumbered by the matching order, so
 // the current partial length equals the position being matched.
 
-#define VESM_MAXV 16
+#define ER_MAXV 16
 
 struct LevelMeta {
   int u;   // position being matched
   int nbu; // number of mapped backward neighbours of u
-  int bu[VESM_MAXV];
+  int bu[ER_MAXV];
 };
 
 // Expand the `count` partials of `d_in` (rows of `len` candidate indices, with
@@ -21,7 +21,7 @@ struct LevelMeta {
 // level appends rows to `d_out` (and their multiplicities to `d_out_w`) and
 // counts them in `d_out_count`, which can exceed `cap` when the level does not
 // fit; the last level only accumulates the weighted match count in `d_match`.
-void vesm_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
+void er_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
                        const int *d_in, const unsigned long long *d_in_w,
                        int count, int len, int *d_out,
                        unsigned long long *d_out_w, int *d_out_count,
@@ -46,9 +46,9 @@ void vesm_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
 struct FoldPlan {
   int m;
   int start;
-  int a[VESM_MAXV];             // anchor of position start + t
-  unsigned s_mask[VESM_MAXV];   // earlier positions sharing its label
-  unsigned rel_mask[VESM_MAXV]; // earlier positions ordered against it
+  int a[ER_MAXV];             // anchor of position start + t
+  unsigned s_mask[ER_MAXV];   // earlier positions sharing its label
+  unsigned rel_mask[ER_MAXV]; // earlier positions ordered against it
 };
 
 // Folds the run into the multiplicities: every partial of `d_in` (rows of
@@ -59,7 +59,7 @@ struct FoldPlan {
 // in `d_out_w`; the output never has more rows than the input.  With
 // last == 1 the run ends the order and the multiplicities are added to
 // `d_match`.
-void vesm_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
+void er_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
                       const int *d_in, const unsigned long long *d_in_w,
                       int count, int len, int *d_out,
                       unsigned long long *d_out_w, int *d_out_count, int cap,
@@ -73,7 +73,7 @@ void vesm_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
 // partial, one lane per candidate.  (One thread per partial was tried for
 // large frontiers, where the lists are short: fastest on half of them, but up
 // to 3x slower than this kernel on skewed ones and slower in total.)
-void vesm_launch_front(const candidate_graph_GPU &cg, const LevelMeta &meta,
+void er_launch_front(const candidate_graph_GPU &cg, const LevelMeta &meta,
                        const FoldPlan &plan, const int *d_in,
                        const unsigned long long *d_in_w, int count, int len,
                        int blocks, unsigned long long *d_match,

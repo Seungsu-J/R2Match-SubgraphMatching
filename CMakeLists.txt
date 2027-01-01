@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
     set(CMAKE_CUDA_ARCHITECTURES "75" CACHE STRING "CUDA architectures")
 endif()
-project(VESM LANGUAGES CUDA CXX)
+project(ER LANGUAGES CUDA CXX)
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -33,17 +33,17 @@ endif()
 
 add_library(graph_objects SHARED graph.cu graph.h)
 
-add_library(vesm_objects SHARED candidate.cu candidate.h data_graph.cu data_graph.h filter.cu filter.h bfs_kernels.cu bfs.h suffix_dfs.cu suffix.h dfs_stk.h idle_queue.h dedup.cu dedup.h enumeration.cu enumeration.h gpu_mem.h query_error.h frontier_order.cu frontier_order.h)
+add_library(er_objects SHARED candidate.cu candidate.h data_graph.cu data_graph.h filter.cu filter.h bfs_kernels.cu bfs.h suffix_dfs.cu suffix.h dfs_stk.h idle_queue.h dedup.cu dedup.h enumeration.cu enumeration.h gpu_mem.h query_error.h frontier_order.cu frontier_order.h)
 if (DFS_PROFILE)
-    target_compile_definitions(vesm_objects PRIVATE DFS_PROFILE)
+    target_compile_definitions(er_objects PRIVATE DFS_PROFILE)
 endif()
 if (FILTER_PROFILE)
-    target_compile_definitions(vesm_objects PRIVATE FILTER_PROFILE)
+    target_compile_definitions(er_objects PRIVATE FILTER_PROFILE)
 endif()
 
-set_target_properties(graph_objects vesm_objects PROPERTIES
+set_target_properties(graph_objects er_objects PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     POSITION_INDEPENDENT_CODE ON)
 
-add_executable(VESM main.cu bfs.h)
-target_link_libraries(VESM PRIVATE graph_objects vesm_objects)
+add_executable(ER main.cu bfs.h)
+target_link_libraries(ER PRIVATE graph_objects er_objects)

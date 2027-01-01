@@ -1,5 +1,5 @@
-#ifndef VESM_SUFFIX_H
-#define VESM_SUFFIX_H
+#ifndef ER_SUFFIX_H
+#define ER_SUFFIX_H
 
 #include "candidate.h"
 #include "graph.h"
@@ -51,10 +51,10 @@ struct AggPlan {
 // to belong to the suffix: with begin_len >= agg.start the first
 // begin_len + 1 - agg.start tail positions are enumerated like any other and
 // only the rest is aggregated.
-int vesm_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
+int er_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
                            bool use_index = true);
 
-ull vesm_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
+ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
                            const int *d_begin_partials, int count,
                            int begin_len, unsigned label_mask,
                            unsigned backward_mask, bool sort_prefix = false,
@@ -64,7 +64,7 @@ ull vesm_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
                            bool use_index = true,
                            EnumerationFrontier history = {});
 
-ull vesm_launch_suffix_dfs_sym(const candidate_graph_GPU &cg,
+ull er_launch_suffix_dfs_sym(const candidate_graph_GPU &cg,
                                const Graph_GPU &Q, const int *d_begin_partials,
                                int count, int begin_len, unsigned label_mask,
                                unsigned backward_mask,

@@ -1,5 +1,5 @@
-#ifndef VESM_DATA_GRAPH_H
-#define VESM_DATA_GRAPH_H
+#ifndef ER_DATA_GRAPH_H
+#define ER_DATA_GRAPH_H
 
 #include "graph.h"
 #include "params.h"

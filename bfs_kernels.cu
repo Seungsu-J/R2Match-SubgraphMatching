@@ -200,7 +200,7 @@ fold_run(const candidate_graph_GPU &cg, const FoldPlan &fp,
 // ---------------------------------------------------------------------------
 // One thread per partial: the run is folded into its multiplicity.
 template <bool Retain>
-__global__ void vesm_fold_kernel(
+__global__ void er_fold_kernel(
     const candidate_graph_GPU cg, const FoldPlan fp,
     const int *__restrict__ in, const unsigned long long *__restrict__ in_w,
     int count, int len, int *__restrict__ out,
@@ -251,7 +251,7 @@ __global__ void vesm_fold_kernel(
     atomicAdd(match_count, (unsigned long long)s_match);
 }
 
-void vesm_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
+void er_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
                       const int *d_in, const unsigned long long *d_in_w,
                       int count, int len, int *d_out,
                       unsigned long long *d_out_w, int *d_out_count, int cap,
@@ -264,11 +264,11 @@ void vesm_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
   if (blocks < 1)
     blocks = 1;
   if (folded.choices)
-    vesm_fold_kernel<true><<<blocks, threads>>>(
+    er_fold_kernel<true><<<blocks, threads>>>(
         cg, plan, d_in, d_in_w, count, len, d_out, d_out_w, d_out_count,
         cap, last, d_match, history, folded);
   else
-    vesm_fold_kernel<false><<<blocks, threads>>>(
+    er_fold_kernel<false><<<blocks, threads>>>(
         cg, plan, d_in, d_in_w, count, len, d_out, d_out_w, d_out_count,
         cap, last, d_match, history, folded);
 }
@@ -276,7 +276,7 @@ void vesm_launch_fold(const candidate_graph_GPU &cg, const FoldPlan &plan,
 // ---------------------------------------------------------------------------
 // One warp per partial, one lane per candidate of the last enumerated
 // position; every valid candidate contributes the folded run behind it.
-__global__ void vesm_front_kernel(
+__global__ void er_front_kernel(
     const candidate_graph_GPU cg, const LevelMeta gm, const FoldPlan fp,
     const int *__restrict__ in, int count, int len,
     unsigned long long *__restrict__ match_count,
@@ -291,8 +291,8 @@ __global__ void vesm_front_kernel(
   int lane = tid & 31;
   int warp_local = tid >> 5;
   int warps_blk = blockDim.x >> 5;
-  int *sp = smem + warp_local * (2 * VESM_MAXV);
-  int *sud = sp + VESM_MAXV;
+  int *sp = smem + warp_local * (2 * ER_MAXV);
+  int *sud = sp + ER_MAXV;
 
   int u = gm.u;
   int gwarp = blockIdx.x * warps_blk + warp_local;
@@ -341,7 +341,7 @@ __global__ void vesm_front_kernel(
   }
 }
 
-void vesm_launch_front(const candidate_graph_GPU &cg, const LevelMeta &meta,
+void er_launch_front(const candidate_graph_GPU &cg, const LevelMeta &meta,
                        const FoldPlan &plan, const int *d_in,
                        const unsigned long long *d_in_w, int count, int len,
                        int blocks, unsigned long long *d_match,
@@ -354,15 +354,15 @@ void vesm_launch_front(const candidate_graph_GPU &cg, const LevelMeta &meta,
     blocks = need;
   if (blocks < 1)
     blocks = 1;
-  size_t shmem = (size_t)warps_blk * 2 * VESM_MAXV * sizeof(int);
-  vesm_front_kernel<<<blocks, threads, shmem>>>(cg, meta, plan, d_in, count,
+  size_t shmem = (size_t)warps_blk * 2 * ER_MAXV * sizeof(int);
+  er_front_kernel<<<blocks, threads, shmem>>>(cg, meta, plan, d_in, count,
                                                 len, d_match, partial_order,
                                                 d_in_w, history);
 }
 
 // ---------------------------------------------------------------------------
 // One warp per partial, one lane per candidate of the next query vertex.
-__global__ void vesm_vertex_kernel(
+__global__ void er_vertex_kernel(
     const candidate_graph_GPU cg, const LevelMeta gm,
     const int *__restrict__ in, int count, int len, int *__restrict__ out,
     int *__restrict__ out_count, int out_len, int cap, int last,
@@ -380,8 +380,8 @@ __global__ void vesm_vertex_kernel(
   int lane = tid & 31;
   int warp_local = tid >> 5;
   int warps_blk = blockDim.x >> 5;
-  int *sp = smem + warp_local * (2 * VESM_MAXV);
-  int *sud = sp + VESM_MAXV;
+  int *sp = smem + warp_local * (2 * ER_MAXV);
+  int *sud = sp + ER_MAXV;
 
   int u = gm.u;
   int gwarp = blockIdx.x * warps_blk + warp_local;
@@ -435,7 +435,7 @@ __global__ void vesm_vertex_kernel(
   }
 }
 
-void vesm_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
+void er_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
                        const int *d_in, const unsigned long long *d_in_w,
                        int count, int len, int *d_out,
                        unsigned long long *d_out_w, int *d_out_count,
@@ -450,8 +450,8 @@ void vesm_launch_level(const candidate_graph_GPU &cg, const LevelMeta &meta,
     blocks = need;
   if (blocks < 1)
     blocks = 1;
-  size_t shmem = (size_t)warps_blk * 2 * VESM_MAXV * sizeof(int);
-  vesm_vertex_kernel<<<blocks, threads, shmem>>>(
+  size_t shmem = (size_t)warps_blk * 2 * ER_MAXV * sizeof(int);
+  er_vertex_kernel<<<blocks, threads, shmem>>>(
       cg, meta, d_in, count, len, d_out, d_out_count, out_len, cap, last,
       d_match, partial_order, d_in_w, d_out_w, history, d_out_groups);
 }

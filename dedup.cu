@@ -275,7 +275,7 @@ void DedupWorkspace::reset() {
   capacity = 0;
 }
 
-int vesm_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
+int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
                        int count, int len, unsigned key_mask, int *d_out_rows,
                        unsigned long long *d_out_w, DedupWorkspace &ws,
                        int field_bits, float *elapsed_ms,
@@ -493,12 +493,12 @@ __global__ void fill_ones_kernel(unsigned long long *w, int n) {
     w[i] = 1ull;
 }
 
-void vesm_dedup_fill_ones(unsigned long long *w, int n) {
+void er_dedup_fill_ones(unsigned long long *w, int n) {
   fill_ones_kernel<<<grid_for(n, 256), 256>>>(w, n);
   cudaCheck(cudaGetLastError());
 }
 
-unsigned long long vesm_dedup_probe(const int *d_in, int count, int len,
+unsigned long long er_dedup_probe(const int *d_in, int count, int len,
                                       unsigned key_mask, int field_bits,
                                       unsigned long long *d_keys,
                                       unsigned long long *d_scratch,

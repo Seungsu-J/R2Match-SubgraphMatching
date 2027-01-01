@@ -1,5 +1,5 @@
-#ifndef VESM_FILTER_H
-#define VESM_FILTER_H
+#ifndef ER_FILTER_H
+#define ER_FILTER_H
 
 #include "data_graph.h"
 #include "graph.h"

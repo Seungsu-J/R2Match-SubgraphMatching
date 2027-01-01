@@ -1,5 +1,5 @@
-#ifndef VESM_ENUMERATION_H
-#define VESM_ENUMERATION_H
+#ifndef ER_ENUMERATION_H
+#define ER_ENUMERATION_H
 
 #include "params.h"
 #include <cstddef>

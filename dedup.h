@@ -1,5 +1,5 @@
-#ifndef VESM_DEDUP_H
-#define VESM_DEDUP_H
+#ifndef ER_DEDUP_H
+#define ER_DEDUP_H
 
 // Frontier deduplication (ported from FSSM-DST's frontier dedup).
 //
@@ -26,7 +26,7 @@
 // Refused when more than eight positions are live: with a wider key the search
 // is essentially the whole mapping and no two partials collapse anyway.
 
-// Field width is chosen at runtime (see vesm_dedup_apply), so a wide-key
+// Field width is chosen at runtime (see er_dedup_apply), so a wide-key
 // build with int candidate indices still packs exactly.
 #define DEDUP_MAX_FIELDS 8
 #define DEDUP_REFUSED (-1)
@@ -68,7 +68,7 @@ struct DedupWorkspace {
 // levels compose.  Weights are 64-bit: after a few levels the frontier can
 // stand for more than 2^32 raw partials (dblp Q_65 reaches 4.6e10), and a
 // 32-bit prefix sum silently wraps.
-int vesm_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
+int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
                        int count, int len, unsigned key_mask, int *d_out_rows,
                        unsigned long long *d_out_w, DedupWorkspace &ws,
                        int field_bits, float *elapsed_ms,
@@ -77,12 +77,12 @@ int vesm_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
 
 // Debug helper: set every weight to 1, so the weighted DFS path can be run on
 // an undeduplicated frontier (its count must then equal the unweighted one).
-void vesm_dedup_fill_ones(unsigned long long *w, int n);
+void er_dedup_fill_ones(unsigned long long *w, int n);
 
 // Fills `keys` with a 64-bit hash of the dedup key of every partial, sorts
 // them, and returns the number of distinct keys.  Probe only: it reports reuse
 // for keys wider than the exact packing supports.
-unsigned long long vesm_dedup_probe(const int *d_in, int count, int len,
+unsigned long long er_dedup_probe(const int *d_in, int count, int len,
                                       unsigned key_mask, int field_bits,
                                       unsigned long long *d_keys,
                                       unsigned long long *d_scratch,

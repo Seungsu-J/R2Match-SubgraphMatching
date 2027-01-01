@@ -1,5 +1,5 @@
-#ifndef VESM_FRONTIER_ORDER_H
-#define VESM_FRONTIER_ORDER_H
+#ifndef ER_FRONTIER_ORDER_H
+#define ER_FRONTIER_ORDER_H
 
 #include <vector>
 

@@ -1088,7 +1088,7 @@ static void dispatch_agg_index(bool use_index, Run run) {
   run(std::false_type{});
 }
 
-ull vesm_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
+ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
                              const int *d_begin_partials, int count,
                              int begin_len, unsigned label_mask,
                              unsigned backward_mask, bool sort_prefix,
@@ -1105,7 +1105,7 @@ ull vesm_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
   const SuffixPrefix prefix{history, d_sorted, sample_stride};
   const int dynamic_shared_size = dfs_shared_memory(Q.vcount(), begin_len);
   const int blocks_per_sm =
-      vesm_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, false, use_index);
+      er_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, false, use_index);
   int *d_qdata = nullptr;
   int *d_qmeta = nullptr;
   idle_queue *d_Q = nullptr;
@@ -1762,7 +1762,7 @@ end:
 #endif
 }
 
-ull vesm_launch_suffix_dfs_sym(
+ull er_launch_suffix_dfs_sym(
     const candidate_graph_GPU &cg, const Graph_GPU &Q,
     const int *d_begin_partials, int count, int begin_len, unsigned label_mask,
     unsigned backward_mask, const unsigned int *d_partial_order,
@@ -1779,7 +1779,7 @@ ull vesm_launch_suffix_dfs_sym(
   const SuffixPrefix prefix{history, d_sorted, sample_stride};
   const int dynamic_shared_size = dfs_shared_memory(Q.vcount(), begin_len);
   const int blocks_per_sm =
-      vesm_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, true, use_index);
+      er_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, true, use_index);
   int *d_qdata = nullptr;
   int *d_qmeta = nullptr;
   idle_queue *d_Q = nullptr;
@@ -1848,7 +1848,7 @@ ull vesm_launch_suffix_dfs_sym(
 
 
 // Use the same occupancy calculation for planning and for the actual launch.
-int vesm_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
+int er_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
                            bool use_index) {
   const int shared = dfs_shared_memory(nv, begin_len);
   int blocks = 0;

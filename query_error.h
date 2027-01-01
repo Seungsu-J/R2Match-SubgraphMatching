@@ -1,5 +1,5 @@
-#ifndef VESM_QUERY_ERROR_H
-#define VESM_QUERY_ERROR_H
+#ifndef ER_QUERY_ERROR_H
+#define ER_QUERY_ERROR_H
 
 // A query this build cannot run: too many NLF entries for the filter, or a
 // candidate set too large for the candidate-index type.  It is thrown before
@@ -14,4 +14,4 @@ struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-#endif // VESM_QUERY_ERROR_H
+#endif // ER_QUERY_ERROR_H
