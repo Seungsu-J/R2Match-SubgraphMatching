@@ -414,7 +414,7 @@ private:
     if (!blocks)
       // Model the full engine in every ablation. Runtime search switches
       // choose the kernel only after this common order has been selected.
-      blocks = std::max(1, er_dfs_blocks_per_sm(count_, depth, k, symmetric_,
+      blocks = std::max(1, vesm_dfs_blocks_per_sm(count_, depth, k, symmetric_,
                                                  /*use_index=*/true));
     return {bfs * kBfsCost + dfs / blocks, dfs, depth};
   }

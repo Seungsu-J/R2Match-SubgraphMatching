@@ -1,6 +1,12 @@
 #pragma once
 
-// Use the wide build when a query needs more than SHRT_MAX candidates for a vertex.
+// #define IDLE_CNT
+// #define BALANCE_CNT
+
+// Candidate indices are packed 15 bits wide in the dedup key when the candidate
+// sets fit in a short (the usual case).  A build with -DWIDE_CANDIDATE_SET uses
+// int candidate indices for graphs whose candidate sets exceed SHRT_MAX (e.g.
+// livejournal query_12); the dedup key then widens its field width at runtime.
 #ifndef WIDE_CANDIDATE_SET
 #define SHORT_CANDIDATE_SET
 #endif

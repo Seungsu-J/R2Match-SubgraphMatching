@@ -1,8 +1,23 @@
-#ifndef ER_GPU_MEM_H
-#define ER_GPU_MEM_H
+#ifndef VESM_GPU_MEM_H
+#define VESM_GPU_MEM_H
 
-// Device allocations and frees are ordered on the default stream. The CUDA
-// pool holds freed blocks up to its release threshold and grows on demand.
+// Device memory of the engine.
+//
+// Every device buffer is allocated with cudaMallocAsync and released with
+// cudaFreeAsync on the default stream, so it is served by the device's default
+// CUDA memory pool instead of by the driver.  init() creates the context and
+// reserves the pool once, before anything is timed.  From then on an
+// allocation that fits in the reservation is a sub-allocation of the pool, and
+// a free hands the block back to the pool: the release threshold set in init()
+// keeps the pool from returning it to the driver at the next synchronisation.
+//
+// Stream ordering: the engine's kernels and its allocations all use the
+// default stream.  A cudaFreeAsync therefore takes effect behind the work
+// already queued there, and unlike cudaFree it does not wait for that work.
+//
+// A request that does not fit in the reservation is not an error: the pool
+// grows through the driver at that point, inside whatever is being timed.
+// usage() reports the high-water marks so a run can tell whether that happened.
 
 #include <chrono>
 #include <cstdint>
@@ -12,17 +27,21 @@
 
 namespace gpu_mem {
 
+// The stream every allocation and free of the engine is ordered on.
 inline constexpr cudaStream_t stream = nullptr;
 
-inline double context_ms = 0.0;
-inline double pool_ms = 0.0;
-inline size_t reserved_bytes = 0;
+inline double context_ms = 0.0;   // context creation
+inline double pool_ms = 0.0;      // pool configuration and reservation
+inline size_t reserved_bytes = 0; // what init() left reserved in the pool
+// Streaming multiprocessors of the device, read once in init().  The suffix
+// launch sizes its grid with it; asking the driver there
+// (cudaGetDeviceProperties) took 0.9 ms of a 1.0 ms launch overhead.
 inline int sm_count = 0;
 
 struct Usage {
   size_t used_high;     // most bytes handed out at once since init()
   size_t reserved_high; // most bytes the pool ever held from the driver
-  bool grown;
+  bool grown;           // the pool had to grow past the reservation
 };
 
 inline void check(cudaError_t err, const char *what) {
@@ -32,7 +51,9 @@ inline void check(cudaError_t err, const char *what) {
   }
 }
 
-// Initialize CUDA and reserve up to 90% of free device memory before timing.
+// Creates the CUDA context and reserves `want_bytes` of device memory in the
+// default memory pool, at most 90% of what is free on the device.  Call it
+// before any other CUDA call and before any timer starts.
 inline void init(size_t want_bytes) {
   using Clock = std::chrono::steady_clock;
   auto ms_since = [](Clock::time_point t0) {
@@ -81,6 +102,7 @@ inline void init(size_t want_bytes) {
             bytes >> 20, want_bytes >> 20, free_bytes >> 20);
   }
   if (bytes > 0) {
+    // Reserve by allocating one block and freeing it into the pool.
     void *block = nullptr;
     if (cudaMallocAsync(&block, bytes, stream) == cudaSuccess) {
       check(cudaFreeAsync(block, stream), "cudaFreeAsync");
@@ -105,6 +127,7 @@ inline void init(size_t want_bytes) {
   pool_ms = ms_since(pool_t0);
 }
 
+// Device memory currently handed out by the pool.
 inline size_t used_bytes() {
   int device = 0;
   check(cudaGetDevice(&device), "cudaGetDevice");
@@ -138,4 +161,4 @@ inline Usage usage() {
 
 } // namespace gpu_mem
 
-#endif // ER_GPU_MEM_H
+#endif // VESM_GPU_MEM_H

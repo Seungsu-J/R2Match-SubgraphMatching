@@ -29,23 +29,31 @@ static const ull Zero_ull = 0;
     }                                                                          \
   } while (0)
 
-// Return theoretical occupancy as a percentage, or -1 on CUDA API failure.
+// Calculate the occupancy of the kernel
+// - kernel: CUDA kernel function pointer
+// - blockSize: Number of threads per block
+// - dynamicSharedMemSize: Size of dynamically allocated shared memory per block
+// (in bytes)
+// - Returned value: Occupancy percentage (0.0 ~ 100.0), returns -1.0 on failure
 __host__ static float calculateOccupancy(const void *kernel, int blockSize,
                                          size_t dynamicSharedMemSize = 0) {
   cudaError_t err;
   int deviceId;
   cudaDeviceProp prop;
+  // Get the current device ID
   err = cudaGetDevice(&deviceId);
   if (err != cudaSuccess) {
     fprintf(stderr, "Failed to get device: %s\n", cudaGetErrorString(err));
     return -1.0f;
   }
+  // Get device properties
   err = cudaGetDeviceProperties(&prop, deviceId);
   if (err != cudaSuccess) {
     fprintf(stderr, "Failed to get device properties: %s\n",
             cudaGetErrorString(err));
     return -1.0f;
   }
+  // Get the static resource usage of the kernel
   cudaFuncAttributes attr;
   err = cudaFuncGetAttributes(&attr, kernel);
   if (err != cudaSuccess) {
@@ -53,7 +61,9 @@ __host__ static float calculateOccupancy(const void *kernel, int blockSize,
             cudaGetErrorString(err));
     return -1.0f;
   }
+  // Total Shared Memory = Static + Dynamic
   size_t totalSharedMemSize = attr.sharedSizeBytes + dynamicSharedMemSize;
+  // Calculate the maximum number of active blocks per SM
   int numBlocksPerSm;
   err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
       &numBlocksPerSm, kernel, blockSize, totalSharedMemSize);
@@ -62,7 +72,9 @@ __host__ static float calculateOccupancy(const void *kernel, int blockSize,
             cudaGetErrorString(err));
     return -1.0f;
   }
+  // Calculate the theoretical maximum number of threads
   int maxThreadsPerSm = numBlocksPerSm * blockSize;
+  // Calculate occupancy percentage
   float occupancy =
       (maxThreadsPerSm * 100.0f) / prop.maxThreadsPerMultiProcessor;
   return occupancy;

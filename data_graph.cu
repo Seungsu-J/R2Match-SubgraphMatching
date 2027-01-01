@@ -18,7 +18,16 @@ template <typename T> void upload(T *&dst, const std::vector<T> &src) {
                          cudaMemcpyHostToDevice));
 }
 
-// Split large graphs into position ranges with roughly equal adjacency volume.
+// Runs fn(begin, end) over the positions [0, n), split into ranges of about
+// equal adjacency size (`off` is the adjacency offset of every position).
+//
+// Small graphs are processed on the calling thread.  Measured, not derived:
+// on github (578,006 adjacency entries) threads shorten the build from 31 to
+// 23 ms, but the query that follows then runs about 20% slower in every host
+// and device bucket (1.23 -> 1.5 ms).  The cause was not identified; keeping
+// the calling thread busy instead of joining did not remove it.  From dblp
+// (2.1M entries) upwards the query times are the same either way and the
+// build is 2-2.7x faster with threads.
 template <typename F>
 void for_position_ranges(int n, const std::vector<int> &off, F fn) {
   int threads = (int)std::thread::hardware_concurrency();
@@ -48,6 +57,7 @@ void for_position_ranges(int n, const std::vector<int> &off, F fn) {
 DataGraph::DataGraph(const Graph &G) {
   vcount = G.vcount();
 
+  // Dense label ids, ascending by label value.
   std::vector<int> labels;
   labels.reserve(G.label_vertex_mapping_.size());
   for (const auto &kv : G.label_vertex_mapping_)
@@ -58,6 +68,7 @@ DataGraph::DataGraph(const Graph &G) {
   for (int i = 0; i < label_count; i++)
     label_id[labels[i]] = i;
 
+  // Positions: vertices by (label, id).
   std::vector<int> vlabel(vcount);
   for (int v = 0; v < vcount; v++)
     vlabel[v] = label_id[G.label(v)];
@@ -79,6 +90,7 @@ DataGraph::DataGraph(const Graph &G) {
     }
   }
 
+  // Adjacency in positions, sorted, with its run directory and signatures.
   std::vector<int> adj_off(vcount + 1, 0);
   {
     size_t total = 0;
@@ -159,7 +171,9 @@ DataGraph::DataGraph(const Graph &G) {
   if (!exact_sig)
     upload(d_run_label, run_label);
 
-  // QVMAX query vertices can each use at most the largest label bucket.
+  // Filter workspace.  A query vertex draws its candidates from one bucket, so
+  // QVMAX rows of the largest bucket bound both the bitmap and the output; the
+  // workspace never has to grow inside a query.
   const size_t row_words = ((size_t)std::max(1, max_bucket) + 31) / 32;
   bitmap_words = (size_t)QVMAX * row_words;
   out_capacity = (size_t)QVMAX * std::max(1, max_bucket);

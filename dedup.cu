@@ -7,13 +7,25 @@
 #include "bench.h"
 #include "candidate.h"
 #include "dedup.h"
+#include "enumeration.h"
 #include "gpu_mem.h"
 #include "helper.h"
 
-// Sort packed candidate indices to group exactly equal live states.
+// Frontier deduplication.  See dedup.h for the idea and the key definition.
+//
+// Pipeline (all on the device, no host round trip except the final count):
+//   pack keys -> radix sort (1 pass for <=4 fields, 2 stable passes for <=8)
+//   -> run heads -> inclusive scan -> run starts -> representatives + weights
+//   -> gather the representative rows.
+//
+// The sort is exact: the key is the packed candidate indices, not a hash, so no
+// two distinct states can be merged.  That is the property the count relies on.
 
 namespace {
 
+// One live position occupies `bits` bits of the key.  The width is chosen at
+// runtime from the largest candidate set (15 for a short build, up to 31), so
+// the packing stays exact for both candidate types.
 __device__ __forceinline__ unsigned long long
 pack_fields(const int *row, unsigned mask, int bits) {
   unsigned long long k = 0;
@@ -45,6 +57,7 @@ __global__ void dedup_pack_keys(const int *__restrict__ in, int count, int len,
   vals[i] = i; // the sort carries the row index with the key
 }
 
+// dst[i] = src[perm[i]]
 __global__ void dedup_gather_words(const unsigned long long *__restrict__ src,
                                    const int *__restrict__ perm, int n,
                                    unsigned long long *__restrict__ dst) {
@@ -108,7 +121,9 @@ __global__ void dedup_weights(const int *__restrict__ starts, int runs, int n,
   w[r] = (unsigned long long)(end - starts[r]);
 }
 
-// Sum input weights when representatives already stand for multiple partials.
+// Same, but summing the multiplicities of the group: needed when this frontier
+// was itself deduplicated, so a representative must stand for the sum of what
+// the rows it replaces already stood for.
 __global__ void dedup_weights_sum(const int *__restrict__ starts,
                                   const unsigned long long *__restrict__ wscan,
                                   int runs, int n,
@@ -122,6 +137,8 @@ __global__ void dedup_weights_sum(const int *__restrict__ starts,
   w[r] = hi - lo;
 }
 
+// Multiplicities of the rows in sorted order.  The row id of a sorted position
+// is `vals[i]`, or `task_of[vals[i]]` in the two-word order.
 __global__ void
 dedup_gather_weights(const unsigned long long *__restrict__ in_w,
                      const int *__restrict__ vals,
@@ -146,7 +163,9 @@ __global__ void dedup_gather_rows(const int *__restrict__ in, int len,
   out[i] = in[(size_t)reps[r] * len + c];
 }
 
-// The probe counts distinct hashes. The exact merge uses packed keys.
+// Probe: 64-bit hash of the key, so it can also report reuse for keys wider
+// than the exact packing supports.  Collisions over a few million keys are far
+// below the noise of a count.
 __global__ void dedup_hash_keys(const int *__restrict__ in, int count, int len,
                                 unsigned key_mask, int field_bits,
                                 unsigned long long *__restrict__ keys) {
@@ -256,10 +275,12 @@ void DedupWorkspace::reset() {
   capacity = 0;
 }
 
-int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
+int vesm_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
                        int count, int len, unsigned key_mask, int *d_out_rows,
                        unsigned long long *d_out_w, DedupWorkspace &ws,
-                       int field_bits, float *elapsed_ms) {
+                       int field_bits, float *elapsed_ms,
+                       EnumerationHistory *history, EnumerationFrontier &frontier,
+                       const candidate_graph_GPU &cg) {
   *elapsed_ms = 0.0f;
   const int fields = __builtin_popcount(key_mask);
   if (fields == 0 || count < 2)
@@ -275,6 +296,7 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
     algo_bench::search_cpu_ms += algo_bench::since_ms(reserve_t0);
   if (!reserved)
     return DEDUP_REFUSED;
+  // Fields per 64-bit word, and therefore how many live positions fit.
   const int per_word = 64 / field_bits;
   const int max_fields = 2 * per_word;
   if (fields > max_fields)
@@ -298,8 +320,13 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
 
   const auto key_alloc_t0 = algo_bench::Clock::now();
   if (two_words && !ws.d_k1) {
-    // Allocate for workspace capacity. A later pass can have more rows without
-    // triggering reserve(), and it reuses both buffers.
+    // Allocate the second key word lazily: most handoffs need only one.  On
+    // failure free both, so the next call sees a clean pair.
+    //
+    // Sized by the capacity, not by this call's count: the pair is kept for
+    // the following two-word passes and only reserve() frees it, when the
+    // capacity grows.  A later pass with more rows that still fit the capacity
+    // would otherwise write past the end of both.
     if (cudaMallocAsync((void **)&ws.d_k1,
                         (size_t)ws.capacity * sizeof(unsigned long long),
                         gpu_mem::stream) != cudaSuccess ||
@@ -337,7 +364,13 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
       two_words ? ws.d_k1 : nullptr, ws.d_vals);
   cudaCheck(cudaGetLastError());
 
-  // Stable sorts by low and then high word produce lexicographic key order.
+  // Sort.  DeviceRadixSort::SortPairs is stable, so sorting by the low word
+  // and then stably by the high word yields a lexicographic (high, low) order.
+  //
+  // The second pass carries *first-pass positions*, not row ids: the low word
+  // is only available in first-pass order, so the final order must be able to
+  // name a position there.  Row ids are recovered through the first-pass
+  // permutation when a representative is picked.
   size_t tb = 0;
   cub::DeviceRadixSort::SortPairs(nullptr, tb, ws.d_k0, ws.d_k0_b, ws.d_vals,
                                   ws.d_vals_b, count, 0, 64);
@@ -357,6 +390,7 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
   const int *task_of = nullptr;   // first-pass permutation, two-word case
 
   if (two_words) {
+    // High word permuted into first-pass order, then stably sorted by it.
     dedup_gather_words<<<blocks, threads>>>(ws.d_k1, ws.d_vals_b, count,
                                             ws.d_k1_b);
     cudaCheck(cudaGetLastError());
@@ -411,7 +445,8 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
   if (algo_bench::enabled)
     algo_bench::gpu_begin();
   if (d_in_w) {
-    // A prefix sum lets each group compute its total weight from its endpoints.
+    // Sum the group's multiplicities through a prefix sum over the sorted
+    // order: one scan instead of a long serial run or contended atomics.
     dedup_gather_weights<<<blocks, threads>>>(d_in_w, vals_sorted, task_of,
                                               count, ws.d_wsorted);
     cudaCheck(cudaGetLastError());
@@ -445,6 +480,10 @@ int er_dedup_apply(const int *d_in, const unsigned long long *d_in_w,
   cudaEventElapsedTime(elapsed_ms, e0, e1);
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
+  if (history && runs < count &&
+      !history->merge(cg, d_in, count, len, key_mask, runs,
+                      vals_sorted, task_of, ws.d_starts, d_out_w, frontier))
+    return DEDUP_REFUSED;
   return runs;
 }
 
@@ -454,12 +493,12 @@ __global__ void fill_ones_kernel(unsigned long long *w, int n) {
     w[i] = 1ull;
 }
 
-void er_dedup_fill_ones(unsigned long long *w, int n) {
+void vesm_dedup_fill_ones(unsigned long long *w, int n) {
   fill_ones_kernel<<<grid_for(n, 256), 256>>>(w, n);
   cudaCheck(cudaGetLastError());
 }
 
-unsigned long long er_dedup_probe(const int *d_in, int count, int len,
+unsigned long long vesm_dedup_probe(const int *d_in, int count, int len,
                                       unsigned key_mask, int field_bits,
                                       unsigned long long *d_keys,
                                       unsigned long long *d_scratch,

@@ -1,15 +1,44 @@
-#ifndef ER_DATA_GRAPH_H
-#define ER_DATA_GRAPH_H
+#ifndef VESM_DATA_GRAPH_H
+#define VESM_DATA_GRAPH_H
 
 #include "graph.h"
 #include "params.h"
 #include <unordered_map>
 #include <vector>
 
-// Vertices are ordered by (label, id). Each label occupies one contiguous bucket.
-// Adjacency stores positions in that order, grouped into runs by neighbor label.
-// A run's length gives the neighbor-label frequency. The any/two signatures are
-// exact for up to 64 labels and only reject candidates when labels alias.
+// Query-independent index of the data graph, built once at load time and
+// mirrored on the device.  It replaces the per-vertex label-frequency hash
+// maps (Graph::nlf_) that the CPU filter probes.
+//
+// Positions.  The vertices are renumbered by (label, id); the rank of a vertex
+// in that order is its *position*.  The vertices of one label are then one
+// contiguous range of positions (its bucket), in ascending id order, so
+//   - a query vertex draws its candidates from one position range, and a
+//     candidate bitmap only needs one bit per vertex of that range;
+//   - ascending positions inside a bucket are ascending vertex ids.
+// Everything below is indexed by position, and the adjacency holds positions.
+//
+// Runs.  The adjacency of a vertex is sorted by position, which makes it
+// sorted by (label of the neighbour, neighbour id), and is cut into runs of
+// equal label:
+//
+//   adj[run_start[r] .. run_start[r + 1])   neighbours with label run_label[r]
+//   vrun[p] .. vrun[p + 1]                   the runs of position p, by label
+//
+// The neighbours of a vertex with a given label are one contiguous, id-sorted
+// range, and the number of them (the NLF entry) is the length of a run.
+//
+// Signatures.  sig[p].any has bit (l mod 64) set when p has a neighbour with
+// dense label l, sig[p].two when it has at least two.  With at most 64 labels
+// (`exact_sig`) the bits are exact, so
+//   - "at least 1" and "at least 2" neighbours labelled l are answered by the
+//     signature alone;
+//   - the run for label l is vrun[p] + popcount(any & ((1 << l) - 1)), no
+//     search.
+// With more labels the signatures are a necessary condition only and the run
+// is found by binary search over run_label.
+//
+// Labels are remapped to dense ids 0..label_count-1 (ascending label value).
 class DataGraph {
 public:
   struct VertexSig {
@@ -20,8 +49,9 @@ public:
   int vcount = 0;
   int label_count = 0;
   bool exact_sig = false; // label_count <= 64
-  int max_bucket = 0;
+  int max_bucket = 0;     // size of the largest bucket
 
+  // ---- host ----
   std::unordered_map<int, int> label_id; // label value -> dense id
   std::vector<int> bucket_off;           // label_count + 1, in positions
   std::vector<int> vertex_of;            // position -> vertex id
@@ -35,6 +65,7 @@ public:
   // candidate set being probed, -1 elsewhere.  Always restored to -1.
   std::vector<int> slot;
 
+  // ---- device ----
   VertexSig *d_sig = nullptr;
   int *d_vrun = nullptr;
   int *d_run_label = nullptr; // only uploaded when !exact_sig
@@ -48,8 +79,14 @@ public:
   int *d_changed = nullptr;     // QVMAX: last step that shrank each row
   size_t bitmap_words = 0;
 
-  // d_out and its pinned host mirror hold QVMAX + 1 offsets followed by sorted
-  // candidate positions. The search kernels read the corresponding IDs from d_ids.
+  // Filter result, left here by gpu_filter / cpu_filter.  The candidates of
+  // all query vertices are concatenated in query-vertex order, ascending
+  // inside a query vertex:
+  //   d_out / h_out   QVMAX + 1 candidate-set offsets, then the candidates as
+  //                   positions; h_out is the pinned host mirror, which is
+  //                   what the candidate-graph construction reads
+  //   d_ids           the same candidates as data vertex ids; they are only
+  //                   needed by the search kernels, so they stay on the device
   int *d_out = nullptr;
   int *h_out = nullptr;
   int *d_ids = nullptr;

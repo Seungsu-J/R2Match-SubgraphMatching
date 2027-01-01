@@ -7,8 +7,38 @@
 #include <cuda_runtime.h>
 #include <string>
 
-// Each query vertex has a bitmap over its label bucket. The NLF and refinement
-// kernels assign a warp to each word so a ballot can write it without atomics.
+// GPU candidate filter.
+//
+// The design follows FSSM-64mem's filter (one bitmap row per query vertex,
+// written by a filter kernel and compacted with a popcount scan) and changes
+// what dominated its cost:
+//
+//   * FSSM visits every data vertex and rebuilds its neighbour-label histogram
+//     by walking the adjacency (a label gather per neighbour).  Here only the
+//     vertices carrying a query label are visited, and with at most 64 labels
+//     the test is two 64-bit signature compares per vertex; only a required
+//     count of three or more reads the run directory.  The adjacency is never
+//     touched.
+//   * A row has one bit per vertex of the query vertex's label bucket (the
+//     index numbers the vertices by label), not one per data vertex, so the
+//     bitmap, the refinement sweeps and the compaction are all smaller by
+//     roughly the number of labels.
+//   * The refinement only reads the run of the adjacency that holds the query
+//     neighbour's label, and stops at the first supporting neighbour.
+//   * All rows are compacted together, and the compaction also yields the
+//     candidate-set offsets.
+//
+// One warp owns one bitmap word in every kernel: its 32 lanes test the 32
+// vertices of the word and the word is written once from the ballot.  So there
+// are no atomics, the bitmap needs no clearing, and an empty word costs the
+// refinement a single read.
+//
+// Stages (all on the default stream; the host waits once, in the readback of
+// the candidate-set offsets):
+//   nlf_kernel     one warp per (distinct query label, bucket word)
+//   refine_kernel  one launch per step, one warp per word of that row
+//   count_kernel   popcount per block of words (skipped for a single block)
+//   write_kernel   ranks the words and emits the candidates in ascending order
 
 namespace {
 
@@ -17,7 +47,7 @@ namespace {
 
 // Passed to the kernels by value (about 3 KB; the argument limit is 4 KB).
 struct FilterQuery {
-  int n;
+  int n;       // query vertices
   int exact;   // the signatures are exact (at most 64 labels)
   int ngroups; // distinct labels of the feasible query vertices
   int group_wbase[FQ_MAXV + 1]; // prefix sums of the group row lengths (words)
@@ -48,7 +78,7 @@ struct RefineStep {
   int begin; // position of bit 0 of row u
   int kill;  // some query neighbour of u has no row: u keeps no candidate
   int nnb;
-  int nb_u[FQ_MAXV];
+  int nb_u[FQ_MAXV];     // query neighbours of u
   int nb_label[FQ_MAXV]; // their dense labels
   int nb_row[FQ_MAXV];   // first bitmap word of their rows
   int nb_begin[FQ_MAXV]; // position of bit 0 of their rows
@@ -179,6 +209,7 @@ __global__ void refine_kernel(const RefineStep st, int exact,
   }
 }
 
+// block_sum[b] = number of candidates in the words of block b.
 __global__ void count_kernel(const unsigned *__restrict__ bitmap, int cells,
                              int *__restrict__ block_sum) {
   __shared__ int total;
@@ -196,7 +227,10 @@ __global__ void count_kernel(const unsigned *__restrict__ bitmap, int cells,
     block_sum[blockIdx.x] = total;
 }
 
-// Rank each bitmap word using block counts and a local scan, then emit sorted candidates.
+// One thread per bitmap word: rank the word among all words (block sums of
+// the blocks before, then a scan inside the block), emit its candidates as
+// positions and as vertex ids, and record where every row starts.  A
+// single-block launch does not read block_sum.
 __global__ void write_kernel(const FilterQuery fq,
                              const unsigned *__restrict__ bitmap,
                              const int *__restrict__ block_sum,
@@ -262,7 +296,9 @@ __global__ void empty_kernel() {}
 
 inline int blocks_for(int threads) { return std::max(1, (threads + 255) / 256); }
 
-// Profiling synchronizes after every stage and adds overhead.
+// Development build (-DFILTER_PROFILE=ON): synchronise after every stage and
+// print its time.  The synchronisations make the total slower than the normal
+// build, so the lines are for attribution only.
 #ifdef FILTER_PROFILE
 #define FILTER_STAGE(name)                                                     \
   do {                                                                         \
@@ -296,6 +332,7 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
                      " vertices, limit is " + std::to_string(FQ_MAXV));
   }
 
+  // ---- query side (host) ----
   FilterQuery fq;
   memset(&fq, 0, sizeof(fq));
   fq.n = n;
@@ -329,6 +366,7 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
     }
   }
   fq.req_off[n] = nreq;
+  // Rows, in query-vertex order.
   for (int u = 0; u < n; u++) {
     int words = 0;
     if (feasible[u]) {
@@ -338,6 +376,7 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
     fq.row_off[u + 1] = fq.row_off[u] + words;
   }
   const int cells = fq.row_off[n];
+  // Group the feasible query vertices by label.
   {
     int group_label[FQ_MAXV];
     int group_of[FQ_MAXV];
@@ -366,7 +405,9 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
     fq.group_uoff[fq.ngroups] = k;
   }
 
-  // Skip the first step of the reverse pass because it repeats the last forward step.
+  // Refinement schedule: the query vertices in BFS order, then in reverse.
+  // The reverse pass starts at the vertex the forward pass ended with; nothing
+  // changed in between, so that step is left out.
   std::vector<int> bfs_order;
   Q.generate_bfs_order(bfs_order);
   std::vector<int> schedule(bfs_order);
@@ -404,6 +445,7 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
   }
   const auto t1 = Clock::now();
 
+  // ---- device ----
 #ifdef FILTER_PROFILE
   auto stage_t_ = std::chrono::steady_clock::now();
 #endif
@@ -447,6 +489,7 @@ FilterTiming gpu_filter(const Graph &Q, DataGraph &D) {
 
 namespace {
 
+// The host filter of engine/hybrid, unchanged in what it computes.
 void host_filter_sets(Graph &Q, Graph &G, std::vector<std::vector<int>> &cand) {
   const int n = Q.vcount();
   cand.assign(n, std::vector<int>());
@@ -501,6 +544,8 @@ void host_filter_sets(Graph &Q, Graph &G, std::vector<std::vector<int>> &cand) {
 
 } // namespace
 
+// Reference filter.  The sets are computed on the host and then stored in the
+// DataGraph workspace in the form gpu_filter leaves them in.
 FilterTiming cpu_filter(Graph &Q, Graph &G, DataGraph &D) {
   const auto t0 = Clock::now();
   const int n = Q.vcount();

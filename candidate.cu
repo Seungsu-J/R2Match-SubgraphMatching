@@ -118,8 +118,13 @@ void candidate_graph::build_candidate_graph() {
   }
 #endif
 
-  // For u1 < u2, store the candidate indices in C(u2) adjacent to each candidate
-  // of u1. The label run is sorted, so the resulting indices are sorted as well.
+  // Candidate graph on the host, in index positions.  For a query edge
+  // (u1, u2), u1 < u2, and a candidate v of u1, the list is N(v) restricted to
+  // C(u2), as candidate indices of u2.  Every candidate of u2 carries u2's
+  // label, so only the run of N(v) with that label is walked; it is sorted by
+  // position, hence the list comes out sorted by candidate index.  D.slot maps
+  // a position to its index in C(u2) while the edge is processed (-1
+  // otherwise); only the bucket of u2's label is touched.
   h_cg_offset.reserve(1e6);
   h_cg_array.reserve(1e6);
 
@@ -184,6 +189,8 @@ candidate_graph_GPU::candidate_graph_GPU(const candidate_graph &cg) {
   cudaCheck(cudaMemcpy(d_cand_offset, h_cand_offset, (V + 1) * sizeof(int),
                        cudaMemcpyHostToDevice));
 
+  // The vertex ids of the candidates never left the device: the filter keeps
+  // them in the DataGraph workspace in exactly this layout.
   cudaCheck(cudaMallocAsync(&d_cand_set,
                             std::max(1, cg.tot_cand_cnt) * sizeof(int),
                             gpu_mem::stream));
@@ -235,6 +242,7 @@ candidate_graph_GPU::candidate_graph_GPU(const candidate_graph &cg) {
       if (u0 >= u1) {
         continue;
       }
+      // for each query edge (u0, u1) where u0 < u1
 
       int bit_len = ceil_div(cg.cand_len[u1], 32);
 
@@ -242,6 +250,7 @@ candidate_graph_GPU::candidate_graph_GPU(const candidate_graph &cg) {
       h_bitmap_array.resize(h_bitmap_array.size() +
                             bit_len * cg.cand_len[u0]);
 
+      // for each candidate of u0
       for (int vi = 0; vi < cg.cand_len[u0]; vi++) {
         int start_offset =
             h_bitmap_offset[u0 * cg.query_vertex_cnt + u1] + vi * bit_len;
@@ -302,9 +311,11 @@ candidate_graph_GPU::candidate_graph_GPU(const candidate_graph &cg) {
   printf("+------------------------------+---------------+\n");
 }
 
+
 void candidate_graph_GPU::renumber(const candidate_graph &cg,
                                    const std::vector<int> &new_of) {
   const int V = cg.query_vertex_cnt;
+  // The tables as the constructor wrote them, moved to the new numbers.
   std::vector<int> off(V + 1), len32(V), edge(V * V, 0);
   off[V] = cg.tot_cand_cnt;
   int at = 0;

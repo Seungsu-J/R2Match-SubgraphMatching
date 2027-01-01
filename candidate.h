@@ -26,7 +26,10 @@ public:
   Graph &Q, &G;
   DataGraph &D;
 
-  // Candidate positions are sorted. The corresponding data-vertex IDs remain on the device.
+  // Candidate sets, as the filter leaves them in the DataGraph workspace.
+  // cand_pos[u] points at the cand_len[u] candidates of query vertex u as
+  // positions of the index, ascending (which is ascending vertex id).  Their
+  // vertex ids are on the device only (D.d_ids, same order).
   std::vector<int> cand_len;
   std::vector<const int *> cand_pos;
 
@@ -41,6 +44,8 @@ public:
   std::vector<int> h_cg_array;
   std::vector<int> h_cg_offset;
 
+  // Filters the candidates (on the device, or with the host reference filter
+  // when use_cpu_filter is set) and builds the candidate graph.
   candidate_graph(Graph &q, Graph &g, DataGraph &d, bool use_cpu_filter);
 
   void build_candidate_graph();
@@ -85,9 +90,19 @@ public:
 public:
   candidate_graph_GPU(const candidate_graph &cg);
 
-  // Renumbering requires each edge to keep its endpoint order because only the
-  // (smaller, larger) list is stored. Candidate-set offsets become nonmonotonic.
-  // Call once and use the resulting graph only for the DFS suffix.
+  // Renumbers the query vertices on the device: vertex u of `cg`, the host
+  // graph this object was built from, becomes new_of[u].  Only the tables
+  // indexed by query vertex are rewritten; the candidate sets and the
+  // candidate lists stay where they are.  That is enough exactly when the
+  // renumbering keeps the order of the two endpoints of every query edge,
+  // because a list is stored for the direction (smaller, larger) only; the
+  // caller has to guarantee it.  After the call the candidate-set offsets are
+  // no longer ascending, so the size of a set must not be taken from two
+  // consecutive offsets (the BFS level kernel does that for position 0): the
+  // renumbered graph is for the DFS suffix.  Can be called once.
+  //
+  // (This class is a kernel argument, so it cannot hold the host tables
+  // itself; they are derived from `cg` again.)
   void renumber(const candidate_graph &cg, const std::vector<int> &new_of);
 
   __device__ __forceinline__ CandLen_t *

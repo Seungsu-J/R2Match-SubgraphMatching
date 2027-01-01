@@ -9,13 +9,15 @@ public:
   int *head;       // Pointer to the front of the queue
   int *rear;       // Pointer to the back of the queue
   int *size;       // Current number of elements in the queue
-  int *limit_size;
+  int *limit_size; // Maximum capacity of the queue
 
   idle_queue()
       : data(nullptr), head(nullptr), rear(nullptr), size(nullptr),
         limit_size(nullptr) {}
 
+  // Initialize the queue on the device
   __host__ void init(int lim = 2048) {
+    // Allocate and initialize device memory
     cudaCheck(cudaMallocAsync(&limit_size, sizeof(int), gpu_mem::stream));
     cudaCheck(
         cudaMemcpy(limit_size, &lim, sizeof(int), cudaMemcpyHostToDevice));
@@ -35,6 +37,7 @@ public:
     cudaCheck(cudaMemset(size, 0, sizeof(int)));
   }
 
+  // Release device memory resources
   __host__ void deallocate() {
     if (data) {
       cudaFreeAsync(data, gpu_mem::stream);
@@ -58,6 +61,7 @@ public:
 
   __device__ int length() { return *size; }
 
+  // Add an element to the queue (device function)
   __device__ bool enqueue(int elem) {
     __threadfence();
 
@@ -69,6 +73,7 @@ public:
 
     int pos = atomicAdd(rear, 1) % *limit_size;
 
+    // Wait until we can atomically insert the element
     while (atomicCAS(&data[pos], -1, elem) != -1) {
       __nanosleep(100);
     }
@@ -77,6 +82,7 @@ public:
     return true;
   }
 
+  // Remove and return an element from the queue (device function)
   __device__ bool dequeue(int *elem) {
     __threadfence();
     int oldSize = atomicSub(size, 1);
@@ -87,6 +93,7 @@ public:
 
     int pos = atomicAdd(head, 1) % *limit_size;
 
+    // Wait until we can atomically retrieve an element
     int old_val;
     while ((old_val = atomicExch(&data[pos], -1)) == -1) {
       __nanosleep(100);

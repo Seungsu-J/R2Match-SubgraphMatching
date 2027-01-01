@@ -12,30 +12,65 @@
 #include <cstdlib>
 #include <cstring>
 #include <thrust/device_vector.h>
-#include <thrust/sequence.h>
 #include <thrust/sort.h>
 #include <type_traits>
 
-// Each warp owns its profiling counters, so lane 0 can update them without atomics.
+// Optional per-level profiler for the DFS suffix (build with -DDFS_PROFILE).
+//
+// Every warp owns a private slot, so the counters are plain read-modify-write
+// and the only cost is a few scalar accesses by lane 0 per level execution.
+// Counters per level d:
+//   0: level executions (warp iterations that expanded position d)
+//   1: candidate tasks handed to lanes     -> fill = tasks / (32 * exec)
+//   2: lane extensions that survived       -> fanout = succ / tasks
+//   3: warp cycles spent in the level      -> cycle share across levels
+// The level index is the query position being expanded, so the table shows
+// exactly how the DFS suffix spends its time and where lanes go idle.
 #ifdef DFS_PROFILE
 #define PROF_STRIDE 4
 #endif
 
-// Development profiling switch. Skipping injectivity checks invalidates counts.
+// Ablation switch (development only): pretend every injectivity comparison
+// passes, which removes the ancestor-chain loads and compares from the walk.
+// Used to measure how much of the DFS time the injectivity chain costs; the
+// resulting counts are wrong, the control flow is (almost) unchanged.
 #ifdef DFS_NOINJ
 #define INJ_FAIL(a, b) false
 #else
 #define INJ_FAIL(a, b) ((a) == (b))
 #endif
 
-// A stack column stores the index of its root partial. Work stealing copies the root weights with the stack.
+// gMatch-style fine-grained DFS adapted to consume prefix partials from a flat
+// level buffer instead of the MemManager pool.  Used as the suffix of the V/E
+// engine for large-output queries: the BFS prefix builds at most ~10^6 partials
+// with V/E groups, then this kernel counts the remaining vertex extensions
+// without materializing intermediate levels.
+//
+// The DFS machinery (task batching, per-warp shared-memory stacks, work
+// stealing) is ported from gMatch (SJTU-Liquid/gMatch); only the initial
+// partial source and the entry point are new.
+
+struct SuffixPrefix {
+  EnumerationFrontier history;
+  const int *order;
+  int stride;
+
+  __device__ int source_row(int i) const { return order ? order[i] : i * stride; }
+};
+
+// A stack column records its root lane. The per-warp root values carry the
+// group's index in enumeration mode and the multiplicity in count mode. A
+// work steal copies the root values together with the stack.
 static __device__ __forceinline__ unsigned long long
-root_weight(const stk_elem *stk, const unsigned long long *s_init_w,
-            int warp_local, int this_u, int begin_len, int col) {
+root_weight(const stk_elem *stk, const unsigned long long *root_values,
+            int warp_local, int this_u, int begin_len, int col,
+            const EnumerationLayer *history) {
   const int root = (this_u == begin_len) ? col : (int)stk[this_u - 1].root[col];
-  return s_init_w[warp_local * UNROLL_MIN + root];
+  const unsigned long long value = root_values[warp_local * UNROLL_MIN + root];
+  return history ? history->weights[value] : value;
 }
 
+// Walk backwards once as the caller visits successively lower positions.
 static __device__ __forceinline__ CandLen_t
 agg_mapped_index(const stk_elem *stk, const stk_elem_fixed *fixed,
                  int begin_len, int this_u, int lane_v, int p, int &depth,
@@ -47,8 +82,19 @@ agg_mapped_index(const stk_elem *stk, const stk_elem_fixed *fixed,
   return p < begin_len ? fixed[p].mapped_idx[column] : stk[p].mapped_idx[column];
 }
 
-// Count candidates below the symmetry bound, then subtract same-label collisions.
-// Descending mask order lets each position lookup continue from the previous ancestor.
+// Number of ways to map one aggregated pendant u (anchor a) below the partial
+// that ends with candidate lane_v at position this_u.  `lane_parent_idx` is
+// the lane's parent column at level this_u - 1.
+//
+// The candidates are the list of a's image, which is sorted by data vertex.
+//  - Symmetry: a relation p -> u requires data(u) < data(p), so only the list
+//    prefix below min_p data(p) is valid.
+//  - Injectivity: a mapped vertex can collide only if it shares u's label;
+//    each one found in the (bounded) list takes one candidate away.  The list
+//    is not modified, so every bisection uses the same range.
+// Each walk goes down the stack once: the mask positions are visited in
+// descending order and the column is carried along.  Levels below begin_len
+// are the flat prefix rows, so the column stops changing there.
 template <bool UseIndex>
 static __device__ __forceinline__ int
 agg_pendant_count(const candidate_graph_GPU &cg, int u, int a, unsigned s_mask,
@@ -80,6 +126,7 @@ agg_pendant_count(const candidate_graph_GPU &cg, int u, int a, unsigned s_mask,
 #endif
       bound = min(bound, cg.d_get_mapped_v((char)p, idx_p));
     }
+    // Keep only indices below the first disallowed value in the sorted list.
     int lo = 0, hi = (int)len_a;
     while (lo < hi) {
       const int mid = lo + (hi - lo) / 2;
@@ -119,7 +166,8 @@ agg_pendant_count(const candidate_graph_GPU &cg, int u, int a, unsigned s_mask,
 #endif
       const int dv = cg.d_get_mapped_v((char)p, idx_p);
       if (dv < bound) {
-        // Candidate-index order preserves data-vertex order within a set.
+        // The list holds candidate indices, ordered like the (sorted)
+        // candidate set of u, so it is sorted by data vertex.
         int lo = 0, hi = search_hi;
         while (lo <= hi) {
           const int mid = lo + (hi - lo) / 2;
@@ -140,7 +188,19 @@ agg_pendant_count(const candidate_graph_GPU &cg, int u, int a, unsigned s_mask,
   return (int)len_a;
 }
 
-// Distinct labels make the pendant counts independent, so their product counts the tail.
+// Number of ways to map the aggregated tail (see AggPlan) below the partial
+// that ends with candidate lane_v at position this_u = start - 1.  The
+// pendants have pairwise different labels, hence the product.
+//
+// The plan reaches the kernels as scalar arguments, one set per tail position
+// (AGG_KERNEL_PARAMS), not as the struct, and the kernels are compiled once
+// per tail length (template parameter AGG_K): the kernel of a one-pendant tail
+// then contains no code for a second pendant.  Both were measured: the struct
+// as a kernel parameter and a run-time test of the tail length each made the
+// one-pendant tail slower than the single aggregated position it replaces.
+//
+// AGG_REST lists the tail positions behind the first one and AGG_LENGTHS the
+// tail lengths above 1; both follow AGG_MAX.
 #if AGG_MAX != 8
 #error "AGG_REST and AGG_LENGTHS list the tail positions of AGG_MAX == 8"
 #endif
@@ -162,7 +222,8 @@ agg_pendant_count(const candidate_graph_GPU &cg, int u, int a, unsigned s_mask,
   agg_tail_count<AGG_K, UseIndex>(cg, agg_k, agg_start AGG_PASS(0) AGG_REST(AGG_PASS), \
                         stk, fixed, begin_len, this_u, lane_v, col)
 
-// The length-one specialization handles both an empty and a single-vertex tail.
+// AGG_K is the tail length the kernel was compiled for: 1 serves agg_k 0 and
+// 1, a longer one serves agg_k == AGG_K.
 template <int AGG_K, bool UseIndex>
 static __device__ __forceinline__ unsigned long long
 agg_tail_count(const candidate_graph_GPU &cg, AGG_KERNEL_PARAMS,
@@ -190,21 +251,22 @@ static __device__ void init_dfs_stacks(
 
     const int *begin_partials,
     const unsigned long long *begin_weights, // per-partial multiplicity
-    unsigned long long *s_init_w,            // this warp's root weights
+    SuffixPrefix prefix,
+    unsigned long long *root_values, // this warp's group indices or weights
     int this_offset, int partial_matching_cnt, int lane_id,
     const int begin_len) {
 
-  int partial_matching_id = this_offset + lane_id;
+  const int partial_matching_id = this_offset + lane_id;
   stk_elem *e_ptr = this_stk_elem + begin_len;
 
-  if (begin_weights && lane_id < UNROLL_MIN)
-    s_init_w[lane_id] = (partial_matching_id < partial_matching_cnt)
-                            ? begin_weights[partial_matching_id]
-                            : 0ull;
-
   if (lane_id < UNROLL_MIN && partial_matching_id < partial_matching_cnt) {
+    const int row = prefix.source_row(partial_matching_id);
+    if (prefix.history.layer)
+      root_values[lane_id] = prefix.history.group(row);
+    else if (begin_weights)
+      root_values[lane_id] = begin_weights[row];
     const int *this_partial_matching =
-        begin_partials + (size_t)partial_matching_id * begin_len;
+        begin_partials + (size_t)row * begin_len;
 
     for (int depth = 0; depth < begin_len; depth++) {
       this_stk_elem_fixed[depth].mapped_idx[lane_id] =
@@ -213,6 +275,8 @@ static __device__ void init_dfs_stacks(
           cg.d_get_mapped_v(depth, this_partial_matching[depth]);
     }
 
+    // Calculate the minimum length of the candidate set for the current partial
+    // matching
     int next_u = begin_len;
     unsigned bn_mask = Q.d_bknbrs_[next_u];
     int first_uu = __ffs(bn_mask) - 1;
@@ -242,6 +306,8 @@ static __device__ void init_dfs_stacks(
 #ifdef BITMAP_SET_INTERSECTION
     e_ptr->cand_set_u[lane_id] = min_set_u;
 #endif
+  } else if (lane_id < UNROLL_MIN && (prefix.history.layer || begin_weights)) {
+    root_values[lane_id] = 0;
   }
 
   if (lane_id == 0) {
@@ -261,27 +327,30 @@ static __device__ void init_dfs_stacks(
 template <int AGG_K, bool UseIndex>
 __global__ void static dfs_kernel(
     const Graph_GPU Q, const candidate_graph_GPU cg,
-    ull *sum,
+    ull *sum,                  // Sum of the number of valid partial matchings
     const int *begin_partials, // flat prefix partials, count x begin_len
-    int partial_matching_cnt,
+    int partial_matching_cnt,  // Total number of the beginning partial results
     int *begin_offset,   // Atomic variable denoting the next unsolved partial
-    const int begin_len,
+                         // matching
+    const int begin_len, // Length of the beginning partial results
     const unsigned label_mask, const unsigned backward_mask,
-    idle_queue *d_Q,
+    idle_queue *d_Q, // An array of idle queues allocated on the global memory
     unsigned long long *prof, // optional per-warp profiling slots
-    AGG_KERNEL_PARAMS,
-    const unsigned long long *begin_weights // per-partial multiplicity
+    AGG_KERNEL_PARAMS,        // aggregated tail (agg_k == 0: none)
+    const unsigned long long *begin_weights, SuffixPrefix prefix
 ) {
 
-  int tid = threadIdx.x + blockIdx.x * blockDim.x;
-  int warp_id = tid / warpSize;
-  int warp_id_within_blk = warp_id % warpsPerBlock;
-  int lane_id = tid % warpSize;
-  idle_queue *this_queue = d_Q + blockIdx.x;
+  int tid = threadIdx.x + blockIdx.x * blockDim.x;  // Global thread id
+  int warp_id = tid / warpSize;                     // Global warp id
+  int warp_id_within_blk = warp_id % warpsPerBlock; // Warp id within the block
+  int lane_id = tid % warpSize;                     // Lane id within the warp
+  idle_queue *this_queue = d_Q + blockIdx.x;        // Idle queue of this block
 
   __shared__ int s_len[warpsPerBlock];
-  // Keep root weights outside the stack to preserve its shared-memory layout.
-  __shared__ unsigned long long s_init_w[warpsPerBlock * UNROLL_MIN];
+  // Root weights or group IDs of the UNROLL_MIN partials per warp. Kept out
+  // of the stack struct so the unweighted path pays nothing, and copied on a
+  // work steal together with the stack it belongs to.
+  __shared__ unsigned long long root_values[warpsPerBlock * UNROLL_MIN];
   extern __shared__ char shared_mem[];
 
   stk_elem_fixed *s_stk_elem_fixed = (stk_elem_fixed *)shared_mem;
@@ -298,13 +367,14 @@ __global__ void static dfs_kernel(
 #endif
 
 #ifdef LOCAL_WORK_STEALING
-  __shared__ int unfinished;
+  __shared__ int unfinished; // Number of warps that have unfinished tasks
   __shared__ char states[warpsPerBlock]; // State of a warp (0 busy, 1 idle)
 
   unfinished = warpsPerBlock;
   states[warp_id_within_blk] = 0;
 #endif
 
+  // Each warp has one stack
   int *this_stk_len = s_len + warp_id_within_blk;
   stk_elem_fixed *this_stk_elem_fixed =
       s_stk_elem_fixed + warp_id_within_blk * begin_len;
@@ -326,9 +396,10 @@ __global__ void static dfs_kernel(
       break;
     }
 
+    // Initialize the stack with "UNROLL_MIN" beginning partial matchings
     init_dfs_stacks(Q, cg, this_stk_len, this_stk_elem_fixed, this_stk_elem,
-                    first_cand, begin_partials, begin_weights,
-                    s_init_w + warp_id_within_blk * UNROLL_MIN, this_offset,
+                    first_cand, begin_partials, begin_weights, prefix,
+                    root_values + warp_id_within_blk * UNROLL_MIN, this_offset,
                     partial_matching_cnt, lane_id, begin_len);
 
     while (*this_stk_len > begin_len) {
@@ -347,6 +418,7 @@ __global__ void static dfs_kernel(
 #endif
 
 #ifdef LOCAL_WORK_STEALING
+      // if there are idle warps within the thread block
       if (warpsPerBlock > unfinished) {
         for (int depth = begin_len;
              depth <= begin_len + 3 && depth <= *this_stk_len - 1; depth++) {
@@ -357,6 +429,7 @@ __global__ void static dfs_kernel(
             }
           }
 
+          // if this level is okay to split
           if (this_stk_elem[depth].start_set_idx != -1 &&
               unroll_size >= this_stk_elem[depth].start_set_idx + 2) {
             if (lane_id == 0) {
@@ -373,10 +446,10 @@ __global__ void static dfs_kernel(
                 for (int i = 0; i < begin_len; i++) {
                   that_stk_elem_fixed[i] = this_stk_elem_fixed[i];
                 }
-                if (begin_weights) {
+                if (begin_weights || prefix.history.layer) {
                   for (int i = 0; i < UNROLL_MIN; i++) {
-                    s_init_w[requested_id * UNROLL_MIN + i] =
-                        s_init_w[warp_id_within_blk * UNROLL_MIN + i];
+                    root_values[requested_id * UNROLL_MIN + i] =
+                        root_values[warp_id_within_blk * UNROLL_MIN + i];
                   }
                 }
 
@@ -407,12 +480,14 @@ __global__ void static dfs_kernel(
               }
             }
             __syncwarp();
+            // break no matter successfully dequeue or not
             break;
           }
         }
       }
 #endif
 
+      // Process the candidate set of the current stack element
       int lane_parent_idx = -1;
       int lane_idx_within_set = -1;
       int lane_v = -1;
@@ -472,6 +547,8 @@ __global__ void static dfs_kernel(
         int cur_parent = lane_parent_idx;
         int j = *this_stk_len - 2;
         unsigned bn_mask = Q.d_bknbrs_[this_u];
+        // For each backward neighbor uu of this_u (enumerate uu in descending
+        // order)
         while (bn_mask) {
           int uu = 31 - __clz(bn_mask);
           bn_mask &= ~(1u << uu);
@@ -495,6 +572,7 @@ __global__ void static dfs_kernel(
               j--;
 
               if (INJ_FAIL(real_vv, real_lane_v)) {
+                // lane_v has been mapped before
                 flag = false;
                 break;
               }
@@ -512,6 +590,7 @@ __global__ void static dfs_kernel(
             }
           }
 
+          // Now j == uu
           if (real_lane_v >= 0) {
             if (j < begin_len) {
               real_vv = this_stk_elem_fixed[j].mapped_v[cur_parent];
@@ -604,15 +683,18 @@ __global__ void static dfs_kernel(
           } while (*this_stk_len > begin_len);
         }
         __syncwarp();
-      } else {
+      } else { // flag_mask != 0
         if (*this_stk_len == Q.vcount()) {
-          // A valid lane contributes its root partial's weight, so a popcount is insufficient.
+          // With weighted roots, a valid lane contributes the
+          // multiplicity of the root partial it descends from instead
+          // of 1, so the popc shortcut no longer applies.
           unsigned long long leaf_terms;
-          if (begin_weights) {
+          if (begin_weights || prefix.history.layer) {
             unsigned long long c = 0;
             if (flag) {
-              c = root_weight(this_stk_elem, s_init_w, warp_id_within_blk,
-                              this_u, begin_len, lane_parent_idx);
+              c = root_weight(this_stk_elem, root_values, warp_id_within_blk,
+                              this_u, begin_len, lane_parent_idx,
+                              prefix.history.layer);
             }
             for (int off = 16; off > 0; off >>= 1) {
               c += __shfl_down_sync(FULL_MASK, c, off);
@@ -632,18 +714,24 @@ __global__ void static dfs_kernel(
             } while (*this_stk_len > begin_len);
           }
           __syncwarp();
-        } else {
+        } else { // *this_stk_len != Q.vcount()
           if (agg_k > 0 && *this_stk_len == agg_start) {
+            // Every remaining position belongs to the aggregated tail:
+            // count its mappings in closed form instead of pushing
+            // another level.
             unsigned long long contrib = 0;
             if (flag) {
               contrib = AGG_TAIL_COUNT(this_stk_elem, this_stk_elem_fixed,
                                        begin_len, this_u, lane_v,
                                        lane_parent_idx);
             }
-            if (begin_weights && contrib) {
+            if ((begin_weights || prefix.history.layer) && contrib) {
+              // Same multiplicity as the leaf path: every extension
+              // below a root partial belongs to the group it stands for.
               contrib *=
-                  root_weight(this_stk_elem, s_init_w, warp_id_within_blk,
-                              this_u, begin_len, lane_parent_idx);
+                  root_weight(this_stk_elem, root_values, warp_id_within_blk,
+                              this_u, begin_len, lane_parent_idx,
+                              prefix.history.layer);
             }
             for (int off = 16; off > 0; off >>= 1) {
               contrib += __shfl_down_sync(FULL_MASK, contrib, off);
@@ -667,6 +755,8 @@ __global__ void static dfs_kernel(
             }
             __syncwarp();
 
+            // "e_ptr" is the pointer of previous stack top
+            // "new_e_ptr" is the pointer of the level we are about to search
             int next_u = *this_stk_len - 1;
             stk_elem *new_e_ptr = &this_stk_elem[next_u];
             stk_elem_cand *new_cand_ptr = &new_e_ptr->cand;
@@ -675,6 +765,10 @@ __global__ void static dfs_kernel(
               new_e_ptr->cand.cand_len[__popc(flag_mask)] = -1;
             }
             __syncwarp();
+
+            // Select candidates at the current level
+            // Organize their minimum candidate sets
+            // Proceed to the next level
 
             int chosen_index = -1;
             if (flag_mask & (1 << lane_id)) {
@@ -685,6 +779,9 @@ __global__ void static dfs_kernel(
             if (chosen_index >= 0) {
               e_ptr->parent_idx[chosen_index] = lane_parent_idx;
               e_ptr->mapped_idx[chosen_index] = lane_v;
+              // The column descends from parent column lane_parent_idx
+              // (or from root partial lane_parent_idx at the first
+              // level), so it inherits that partial's multiplicity.
               e_ptr->root[chosen_index] =
                   (unsigned char)((this_u == begin_len)
                                       ? lane_parent_idx
@@ -721,6 +818,7 @@ __global__ void static dfs_kernel(
                   }
                 }
 
+                // Now j == uu
                 if (j < begin_len) {
                   vv = this_stk_elem_fixed[j].mapped_idx[cur_parent];
                 } else {
@@ -823,7 +921,11 @@ end:
 
 namespace {
 
-// Allocate the queues and their storage in bulk for the blocks in this launch.
+// Set up the per-block work-stealing queues for one suffix launch.  Only the
+// blocks that are actually launched get a queue, and all queue storage comes
+// from two bulk allocations, so setup is a handful of CUDA calls instead of
+// 5*1024 cudaMallocs plus 5*1024 cudaFrees on return (which cost ~35 ms per
+// launch and dominated short queries).  Returns the number of launched blocks.
 int init_idle_queues(int nblocks, idle_queue **d_Q_out, int **d_qdata,
                      int **d_qmeta) {
   const int cap = 2048;
@@ -859,45 +961,42 @@ int init_idle_queues(int nblocks, idle_queue **d_Q_out, int **d_qdata,
   return nblocks;
 }
 
-__global__ void make_prefix_keys(const int *in, int count, int len,
+__global__ void make_prefix_keys(const int *in, int count, int len, int stride,
                                  unsigned long long *keys, int *idx) {
   int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= count)
     return;
-  const int *row = in + (size_t)p * len;
+  const int source = p * stride;
+  const int *row = in + (size_t)source * len;
   unsigned long long k = 0;
   for (int i = 0; i < len && i < 3; i++) {
     k = (k << 21) ^ (unsigned long long)(row[i] & 0x1fffff);
   }
   keys[p] = k;
-  idx[p] = p;
+  idx[p] = source;
 }
 
-__global__ void gather_strided(const int *in, int count, int len, int stride,
-                               int *out) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int src = i * stride;
-  if (src >= count)
-    return;
-  const int *s = in + (size_t)src * len;
-  int *d = out + (size_t)i * len;
-  for (int j = 0; j < len; j++)
-    d[j] = s[j];
+// Keep the permutation of source rows so every root uses the same row for
+// its partial, multiplicity and group index, including in sampled runs.
+int *sort_prefix_rows(const int *rows, int count, int len, int stride) {
+  thrust::device_vector<unsigned long long> keys(count);
+  int *order = nullptr;
+  cudaCheck(cudaMallocAsync(&order, (size_t)count * sizeof(int),
+                            gpu_mem::stream));
+  constexpr int threads = 256;
+  make_prefix_keys<<<ceil_div(count, threads), threads>>>(
+      rows, count, len, stride, thrust::raw_pointer_cast(keys.data()), order);
+  cudaCheck(cudaGetLastError());
+  thrust::sort_by_key(keys.begin(), keys.end(),
+                      thrust::device_pointer_cast(order));
+  return order;
 }
 
-__global__ void permute_rows(const int *in, const int *idx, int count, int len,
-                             int *out) {
-  int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= count)
-    return;
-  int src = idx[p];
-  const int *s = in + (size_t)src * len;
-  int *d = out + (size_t)p * len;
-  for (int i = 0; i < len; i++)
-    d[i] = s[i];
-}
-
-// The suffix must enumerate one position before it can evaluate an aggregated tail.
+// The tail a launch from begin_len can aggregate.  The aggregate is evaluated
+// on the candidates of position agg.start - 1, which the suffix only expands
+// when begin_len < agg.start; after a later handoff the leading tail positions
+// are ordinary levels and the rest of the tail is still aggregated.  Dropping
+// them needs no new masks: tail positions share no label with one another.
 AggPlan agg_for_launch(const AggPlan &agg, int begin_len) {
   const int drop = agg.first_tail_offset(begin_len);
   if (drop == 0)
@@ -925,6 +1024,10 @@ static unsigned long long *prof_alloc() {
   return d;
 }
 
+// Reduce the per-warp counters and print the per-level table.  fill is the
+// average fraction of the 32 lanes that held a candidate task in a level
+// execution; fanout is the fraction of those tasks that survived validation;
+// cyc_share is the fraction of warp cycles spent expanding that position.
 static void prof_report(const char *tag, unsigned long long *d_prof,
                         int begin_len, int nv) {
   size_t n = (size_t)warpNum * QVMAX * PROF_STRIDE;
@@ -973,6 +1076,7 @@ static int dfs_shared_memory(int nv, int begin_len) {
          warpsPerBlock * begin_len * sizeof(stk_elem_fixed);
 }
 
+// Select the kernel specialization on the host, before entering the DFS.
 template <class Run>
 static void dispatch_agg_index(bool use_index, Run run) {
 #ifdef DFS_AGG_INDEX
@@ -984,48 +1088,24 @@ static void dispatch_agg_index(bool use_index, Run run) {
   run(std::false_type{});
 }
 
-ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
+ull vesm_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
                              const int *d_begin_partials, int count,
                              int begin_len, unsigned label_mask,
                              unsigned backward_mask, bool sort_prefix,
                              int sample_stride, const AggPlan &agg_plan,
-                             const unsigned long long *d_weights, bool use_index) {
+                             const unsigned long long *d_weights, bool use_index,
+                             EnumerationFrontier history) {
   if (count <= 0 || begin_len >= Q.vcount())
     return 0;
   const AggPlan agg = agg_for_launch(agg_plan, begin_len);
+  // The caller already applied the stride to count.
   int *d_sorted = nullptr;
-  int *d_sample = nullptr;
-  if (sample_stride > 1) {
-    int ns = (count + sample_stride - 1) / sample_stride;
-    cudaMallocAsync(&d_sample, (size_t)ns * begin_len * sizeof(int),
-                    gpu_mem::stream);
-    int threads = 256;
-    int blocks = (ns + threads - 1) / threads;
-    gather_strided<<<blocks, threads>>>(d_begin_partials, count, begin_len,
-                                        sample_stride, d_sample);
-    d_begin_partials = d_sample;
-    count = ns;
-  }
-  if (sort_prefix && count > 1) {
-    thrust::device_vector<unsigned long long> keys(count);
-    thrust::device_vector<int> idx(count);
-    thrust::sequence(idx.begin(), idx.end());
-    int threads = 256;
-    int blocks = (count + threads - 1) / threads;
-    make_prefix_keys<<<blocks, threads>>>(d_begin_partials, count, begin_len,
-                                          thrust::raw_pointer_cast(keys.data()),
-                                          thrust::raw_pointer_cast(idx.data()));
-    thrust::sort_by_key(keys.begin(), keys.end(), idx.begin());
-    cudaMallocAsync(&d_sorted, (size_t)count * begin_len * sizeof(int),
-                    gpu_mem::stream);
-    permute_rows<<<blocks, threads>>>(d_begin_partials,
-                                      thrust::raw_pointer_cast(idx.data()),
-                                      count, begin_len, d_sorted);
-    d_begin_partials = d_sorted;
-  }
+  if (sort_prefix && count > 1)
+    d_sorted = sort_prefix_rows(d_begin_partials, count, begin_len, sample_stride);
+  const SuffixPrefix prefix{history, d_sorted, sample_stride};
   const int dynamic_shared_size = dfs_shared_memory(Q.vcount(), begin_len);
   const int blocks_per_sm =
-      er_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, false, use_index);
+      vesm_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, false, use_index);
   int *d_qdata = nullptr;
   int *d_qmeta = nullptr;
   idle_queue *d_Q = nullptr;
@@ -1056,7 +1136,7 @@ ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
     dfs_kernel<K, UseIndex><<<thread_block_num, threadsPerBlock, dynamic_shared_size>>>( \
         Q, cg, d_sum, d_begin_partials, count, d_begin_offset, begin_len,      \
         label_mask, backward_mask, d_Q, d_prof, AGG_KERNEL_ARGS(agg),          \
-        d_weights);                                                            \
+        d_weights, prefix);                                                    \
     break;
       AGG_LENGTHS(AGG_CASE)
 #undef AGG_CASE
@@ -1064,12 +1144,13 @@ ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
       dfs_kernel<1, UseIndex><<<thread_block_num, threadsPerBlock, dynamic_shared_size>>>(
           Q, cg, d_sum, d_begin_partials, count, d_begin_offset, begin_len,
           label_mask, backward_mask, d_Q, d_prof, AGG_KERNEL_ARGS(agg),
-          d_weights);
+          d_weights, prefix);
     }
   });
   if (algo_bench::enabled)
     algo_bench::suffix_ms += algo_bench::gpu_end();
-  cudaDeviceSynchronize();
+  cudaCheck(cudaGetLastError());
+  cudaCheck(cudaDeviceSynchronize());
 #ifdef DFS_PROFILE
   prof_report("nonsym", d_prof, begin_len, Q.vcount());
   cudaFreeAsync(d_prof, gpu_mem::stream);
@@ -1088,8 +1169,6 @@ ull er_launch_suffix_dfs(const candidate_graph_GPU &cg, const Graph_GPU &Q,
   cudaFreeAsync(d_qmeta, gpu_mem::stream);
   if (d_sorted)
     cudaFreeAsync(d_sorted, gpu_mem::stream);
-  if (d_sample)
-    cudaFreeAsync(d_sample, gpu_mem::stream);
   return ret;
 }
 
@@ -1100,18 +1179,18 @@ __global__ void static dfs_kernel_sym(
     const int begin_len, const unsigned label_mask,
     const unsigned backward_mask, int *d_partial_order, idle_queue *d_Q,
     unsigned long long *prof,
-    AGG_KERNEL_PARAMS,
-    const unsigned long long *begin_weights // per-partial multiplicity
+    AGG_KERNEL_PARAMS, // aggregated tail (agg_k == 0: none)
+    const unsigned long long *begin_weights, SuffixPrefix prefix
 ) {
 
   int tid = threadIdx.x + blockIdx.x * blockDim.x;
   int warp_id = tid / warpSize;
   int warp_id_within_blk = warp_id % warpsPerBlock;
   int lane_id = tid % warpSize;
-  idle_queue *this_queue = d_Q + blockIdx.x;
+  idle_queue *this_queue = d_Q + blockIdx.x; // Idle queue of this block
 
   __shared__ int s_len[warpsPerBlock];
-  __shared__ unsigned long long s_init_w[warpsPerBlock * UNROLL_MIN];
+  __shared__ unsigned long long root_values[warpsPerBlock * UNROLL_MIN];
   __shared__ uint32_t s_partial_order[32];
   extern __shared__ char shared_mem[];
 
@@ -1133,7 +1212,7 @@ __global__ void static dfs_kernel_sym(
 #endif
 
 #ifdef LOCAL_WORK_STEALING
-  __shared__ int unfinished;
+  __shared__ int unfinished; // Number of warps that have unfinished tasks
   __shared__ char states[warpsPerBlock]; // State of a warp (0 busy, 1 idle)
 
   unfinished = warpsPerBlock;
@@ -1162,8 +1241,8 @@ __global__ void static dfs_kernel_sym(
     }
 
     init_dfs_stacks(Q, cg, this_stk_len, this_stk_elem_fixed, this_stk_elem,
-                    first_cand, begin_partials, begin_weights,
-                    s_init_w + warp_id_within_blk * UNROLL_MIN, this_offset,
+                    first_cand, begin_partials, begin_weights, prefix,
+                    root_values + warp_id_within_blk * UNROLL_MIN, this_offset,
                     partial_matching_cnt, lane_id, begin_len);
 
     while (*this_stk_len > begin_len) {
@@ -1182,6 +1261,7 @@ __global__ void static dfs_kernel_sym(
 #endif
 
 #ifdef LOCAL_WORK_STEALING
+      // if there are idle warps within the thread block
       if (warpsPerBlock > unfinished) {
         for (int depth = begin_len;
              depth <= begin_len + 3 && depth <= *this_stk_len - 1; depth++) {
@@ -1192,6 +1272,7 @@ __global__ void static dfs_kernel_sym(
             }
           }
 
+          // if this level is okay to split
           if (this_stk_elem[depth].start_set_idx != -1 &&
               unroll_size >= this_stk_elem[depth].start_set_idx + 2) {
             if (lane_id == 0) {
@@ -1208,10 +1289,10 @@ __global__ void static dfs_kernel_sym(
                 for (int i = 0; i < begin_len; i++) {
                   that_stk_elem_fixed[i] = this_stk_elem_fixed[i];
                 }
-                if (begin_weights) {
+                if (begin_weights || prefix.history.layer) {
                   for (int i = 0; i < UNROLL_MIN; i++) {
-                    s_init_w[requested_id * UNROLL_MIN + i] =
-                        s_init_w[warp_id_within_blk * UNROLL_MIN + i];
+                    root_values[requested_id * UNROLL_MIN + i] =
+                        root_values[warp_id_within_blk * UNROLL_MIN + i];
                   }
                 }
 
@@ -1242,6 +1323,7 @@ __global__ void static dfs_kernel_sym(
               }
             }
             __syncwarp();
+            // break no matter successfully dequeue or not
             break;
           }
         }
@@ -1455,12 +1537,16 @@ __global__ void static dfs_kernel_sym(
         __syncwarp();
       } else {
         if (*this_stk_len == Q.vcount()) {
+          // With weighted roots, a valid lane contributes the
+          // multiplicity of the root partial it descends from instead
+          // of 1, so the popc shortcut no longer applies.
           unsigned long long leaf_terms;
-          if (begin_weights) {
+          if (begin_weights || prefix.history.layer) {
             unsigned long long c = 0;
             if (flag) {
-              c = root_weight(this_stk_elem, s_init_w, warp_id_within_blk,
-                              this_u, begin_len, lane_parent_idx);
+              c = root_weight(this_stk_elem, root_values, warp_id_within_blk,
+                              this_u, begin_len, lane_parent_idx,
+                              prefix.history.layer);
             }
             for (int off = 16; off > 0; off >>= 1) {
               c += __shfl_down_sync(FULL_MASK, c, off);
@@ -1481,15 +1567,22 @@ __global__ void static dfs_kernel_sym(
           }
           __syncwarp();
         } else if (agg_k > 0 && *this_stk_len == agg_start) {
+          // The aggregated tail of a symmetric query: the same closed form,
+          // with the prefix bounds of the restriction (rel_mask).  It counts
+          // the restricted (canonical) extensions; the caller multiplies by
+          // alpha.
           unsigned long long contrib = 0;
           if (flag) {
             contrib = AGG_TAIL_COUNT(this_stk_elem, this_stk_elem_fixed,
                                      begin_len, this_u, lane_v,
                                      lane_parent_idx);
           }
-          if (begin_weights && contrib) {
-            contrib *= root_weight(this_stk_elem, s_init_w, warp_id_within_blk,
-                                   this_u, begin_len, lane_parent_idx);
+          if ((begin_weights || prefix.history.layer) && contrib) {
+            // Same multiplicity as the leaf path: every extension
+            // below a root partial belongs to the group it stands for.
+            contrib *= root_weight(this_stk_elem, root_values, warp_id_within_blk,
+                                   this_u, begin_len, lane_parent_idx,
+                                   prefix.history.layer);
           }
           for (int off = 16; off > 0; off >>= 1) {
             contrib += __shfl_down_sync(FULL_MASK, contrib, off);
@@ -1531,6 +1624,9 @@ __global__ void static dfs_kernel_sym(
           if (chosen_index >= 0) {
             e_ptr->parent_idx[chosen_index] = lane_parent_idx;
             e_ptr->mapped_idx[chosen_index] = lane_v;
+            // The column descends from parent column lane_parent_idx
+            // (or from root partial lane_parent_idx at the first
+            // level), so it inherits that partial's multiplicity.
             e_ptr->root[chosen_index] =
                 (unsigned char)((this_u == begin_len)
                                     ? lane_parent_idx
@@ -1666,48 +1762,24 @@ end:
 #endif
 }
 
-ull er_launch_suffix_dfs_sym(
+ull vesm_launch_suffix_dfs_sym(
     const candidate_graph_GPU &cg, const Graph_GPU &Q,
     const int *d_begin_partials, int count, int begin_len, unsigned label_mask,
     unsigned backward_mask, const unsigned int *d_partial_order,
     bool sort_prefix, int sample_stride, const AggPlan &agg_plan,
-    const unsigned long long *d_weights, bool use_index) {
+    const unsigned long long *d_weights, bool use_index,
+    EnumerationFrontier history) {
   if (count <= 0 || begin_len >= Q.vcount())
     return 0;
   const AggPlan agg = agg_for_launch(agg_plan, begin_len);
+  // The caller already applied the stride to count.
   int *d_sorted = nullptr;
-  int *d_sample = nullptr;
-  if (sample_stride > 1) {
-    int ns = (count + sample_stride - 1) / sample_stride;
-    cudaMallocAsync(&d_sample, (size_t)ns * begin_len * sizeof(int),
-                    gpu_mem::stream);
-    int threads = 256;
-    int blocks = (ns + threads - 1) / threads;
-    gather_strided<<<blocks, threads>>>(d_begin_partials, count, begin_len,
-                                        sample_stride, d_sample);
-    d_begin_partials = d_sample;
-    count = ns;
-  }
-  if (sort_prefix && count > 1) {
-    thrust::device_vector<unsigned long long> keys(count);
-    thrust::device_vector<int> idx(count);
-    thrust::sequence(idx.begin(), idx.end());
-    int threads = 256;
-    int blocks = (count + threads - 1) / threads;
-    make_prefix_keys<<<blocks, threads>>>(d_begin_partials, count, begin_len,
-                                          thrust::raw_pointer_cast(keys.data()),
-                                          thrust::raw_pointer_cast(idx.data()));
-    thrust::sort_by_key(keys.begin(), keys.end(), idx.begin());
-    cudaMallocAsync(&d_sorted, (size_t)count * begin_len * sizeof(int),
-                    gpu_mem::stream);
-    permute_rows<<<blocks, threads>>>(d_begin_partials,
-                                      thrust::raw_pointer_cast(idx.data()),
-                                      count, begin_len, d_sorted);
-    d_begin_partials = d_sorted;
-  }
+  if (sort_prefix && count > 1)
+    d_sorted = sort_prefix_rows(d_begin_partials, count, begin_len, sample_stride);
+  const SuffixPrefix prefix{history, d_sorted, sample_stride};
   const int dynamic_shared_size = dfs_shared_memory(Q.vcount(), begin_len);
   const int blocks_per_sm =
-      er_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, true, use_index);
+      vesm_dfs_blocks_per_sm(Q.vcount(), begin_len, agg.k, true, use_index);
   int *d_qdata = nullptr;
   int *d_qmeta = nullptr;
   idle_queue *d_Q = nullptr;
@@ -1738,7 +1810,7 @@ ull er_launch_suffix_dfs_sym(
                         dynamic_shared_size>>>(                                \
         Q, cg, d_sum, d_begin_partials, count, d_begin_offset, begin_len,      \
         label_mask, backward_mask, (int *)d_partial_order, d_Q, d_prof,        \
-        AGG_KERNEL_ARGS(agg), d_weights);                                      \
+        AGG_KERNEL_ARGS(agg), d_weights, prefix);                              \
     break;
       AGG_LENGTHS(AGG_CASE)
 #undef AGG_CASE
@@ -1747,12 +1819,13 @@ ull er_launch_suffix_dfs_sym(
                                   dynamic_shared_size>>>(
           Q, cg, d_sum, d_begin_partials, count, d_begin_offset, begin_len,
           label_mask, backward_mask, (int *)d_partial_order, d_Q, d_prof,
-          AGG_KERNEL_ARGS(agg), d_weights);
+          AGG_KERNEL_ARGS(agg), d_weights, prefix);
     }
   });
   if (algo_bench::enabled)
     algo_bench::suffix_ms += algo_bench::gpu_end();
-  cudaDeviceSynchronize();
+  cudaCheck(cudaGetLastError());
+  cudaCheck(cudaDeviceSynchronize());
 #ifdef DFS_PROFILE
   prof_report("sym", d_prof, begin_len, Q.vcount());
   cudaFreeAsync(d_prof, gpu_mem::stream);
@@ -1770,13 +1843,12 @@ ull er_launch_suffix_dfs_sym(
   cudaFreeAsync(d_qmeta, gpu_mem::stream);
   if (d_sorted)
     cudaFreeAsync(d_sorted, gpu_mem::stream);
-  if (d_sample)
-    cudaFreeAsync(d_sample, gpu_mem::stream);
   return ret;
 }
 
+
 // Use the same occupancy calculation for planning and for the actual launch.
-int er_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
+int vesm_dfs_blocks_per_sm(int nv, int begin_len, int agg_k, bool symmetric,
                            bool use_index) {
   const int shared = dfs_shared_memory(nv, begin_len);
   int blocks = 0;

@@ -145,6 +145,9 @@ class Graph_GPU {
 public:
   int vcount_;
 
+  // int *d_adj_;
+  // int *d_offset_;
+
   unsigned *d_bknbrs_;
 
 public:
@@ -153,9 +156,32 @@ public:
   Graph_GPU(const Graph &G, bool is_query) {
     this->vcount_ = G.vcount_;
 
+    // int *h_adj_ = (int *)malloc(sizeof(int) * G.ecount() * 2);
+    // int *h_offset_ = (int *)malloc(sizeof(int) * (G.vcount() + 1));
+    // int off = 0;
+    // for (int i = 0; i < G.vcount(); i++) {
+    //     h_offset_[i] = off;
+    //     for (int j : G.adj_[i]) {
+    //         h_adj_[off++] = j;
+    //     }
+    // }
+    // h_offset_[G.vcount()] = G.ecount() * 2;
+
+    // cudaCheck(cudaMalloc(&d_adj_, sizeof(int) * G.ecount() * 2));
+    // cudaCheck(cudaMalloc(&d_offset_, sizeof(int) * (G.vcount() + 1)));
+    // cudaCheck(cudaMemcpy(d_adj_, h_adj_, sizeof(int) * G.ecount() * 2,
+    //                      cudaMemcpyHostToDevice));
+    // cudaCheck(cudaMemcpy(d_offset_, h_offset_, sizeof(int) * (G.vcount() +
+    // 1),
+    //                      cudaMemcpyHostToDevice));
+
+    // free(h_adj_);
+    // free(h_offset_);
+
     d_bknbrs_ = nullptr;
 
     if (is_query) {
+      // Create index for backward neighbors.
       cudaCheck(cudaMallocAsync(&d_bknbrs_, sizeof(unsigned) * G.bknbrs_.size(),
                                 gpu_mem::stream));
       cudaCheck(cudaMemcpy(d_bknbrs_, G.bknbrs_.data(),
@@ -165,6 +191,8 @@ public:
   }
 
   void __host__ deallocate() {
+    // cudaCheck(cudaFree(d_adj_));
+    // cudaCheck(cudaFree(d_offset_));
     if (d_bknbrs_ != nullptr) {
       cudaCheck(cudaFreeAsync(d_bknbrs_, gpu_mem::stream));
     }

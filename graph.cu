@@ -349,8 +349,9 @@ Graph::Graph(const Graph &q, const std::vector<int> &matching_order) {
 
 int Graph::find_automorphisms(
     std::vector<std::vector<uint32_t>> &embeddings) const {
+  // Note that this method is working on small graphs (tens of vertices) only.
 
-  // Enumerate automorphisms by matching the query against itself.
+  // This method conducts subgraph matching from Q to Q.
   std::vector<bool> visited(vcount_, false);
   std::vector<uint32_t> idx(vcount_);
   std::vector<uint32_t> mapping(vcount_);
@@ -358,6 +359,7 @@ int Graph::find_automorphisms(
   std::vector<std::vector<uint32_t>> global_candidates(vcount_);
   std::vector<std::vector<uint32_t>> backward_neighbors(vcount_);
 
+  // Initialize global candidates.
   for (uint32_t u = 0; u < vcount_; u++) {
     uint32_t u_label = label(u);
     uint32_t u_degree = degree(u);
@@ -372,6 +374,7 @@ int Graph::find_automorphisms(
     }
   }
 
+  // Set backward neighbors to compute local candidates.
   for (uint32_t i = 1; i < vcount_; i++) {
     for (uint32_t j = 0; j < i; j++) {
       if (is_adjacent(i, j)) {
@@ -380,6 +383,7 @@ int Graph::find_automorphisms(
     }
   }
 
+  // Recursive search along the matching order (0, 1, ..., n).
   int cur_level = 0;
   local_candidates[cur_level] = global_candidates[0];
 
@@ -390,6 +394,7 @@ int Graph::find_automorphisms(
       idx[cur_level] += 1;
 
       if (cur_level == vcount_ - 1) {
+        // Find an embedding
         mapping[u] = v;
         embeddings.push_back(mapping);
       } else {
@@ -399,6 +404,7 @@ int Graph::find_automorphisms(
         idx[cur_level] = 0;
 
         {
+          // Compute local candidates.
           u = cur_level;
           for (auto temp_v : global_candidates[u]) {
             if (!visited[temp_v]) {

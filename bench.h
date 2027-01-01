@@ -1,8 +1,36 @@
 #ifndef ALGO_BENCH_H
 #define ALGO_BENCH_H
 
-// ALGO_MS covers query preparation, filtering, candidate-graph construction,
-// and search. CUDA initialization and the data-graph index have separate timers.
+// Algorithm-only benchmark mode.
+//
+// Counted (ALGO_MS):
+//   CPU: query planning/order, the query-side preparation of the filter,
+//        candidate-graph construction, masks, and host-side dynamic allocation
+//        that happens while the algorithm runs.
+//   Filter: the whole stage by host wall clock -- kernels, the wait for them
+//        and the readback of the candidate sets included (stricter than the
+//        "no D2H" rule below, which still applies to the search).
+//        `filter_gpu` is its device part and is reported under gpu.
+//   GPU: the matching kernels themselves (BFS levels, DFS suffix, dedup
+//        pack/sort/scan/gather and optional enumeration history writes).
+//   ENUM_MEM alloc_ms and write_ms are subsets of search_cpu and gpu.
+//   Group propagation and inline fold writes are timed with their kernels.
+//
+// Not counted:
+//   graph load including the query-independent data-graph index (DataGraph,
+//   the counterpart of the NLF tables gMatch builds while loading), CUDA
+//   context creation and the reservation of the device memory pool
+//   (gpu_mem.h; INIT_MS reports both), H2D/D2H copies, allocations before
+//   the timed region, fixed buffers/workspaces that are preallocated, task
+//   pool/idle-queue setup, result extraction, prints, teardown.
+//
+// The mode also silences stdout so only the final INIT_MS, LOAD_MS, ALGO_MS
+// and Result lines are visible.  INIT_MS and LOAD_MS report the context and
+// memory-pool setup and the data-graph load and index build, which are
+// outside ALGO_MS, so that the excluded cost is never hidden.  The
+// output format is the one engine/hybrid and
+// engine/gmatch_probe print, minus the `stats` bucket (this engine has no
+// frontier-statistics kernel).
 
 #include <chrono>
 #include <cstdio>
@@ -29,6 +57,8 @@ inline const char *result_suffix = "";
 inline std::string matching_order;
 inline const char *order_source = "";
 
+// Clears the buckets, so that a process that runs several queries reports
+// each one on its own.
 inline void reset() {
   order_ms = frontier_order_ms = filter_ms = filter_gpu_ms = cgbuild_ms = 0.0;
   search_cpu_ms = cpu_ms = gpu_ms = dedup_ms = suffix_ms = 0.0;
@@ -38,6 +68,7 @@ inline void reset() {
   order_source = "";
 }
 
+// The `total` of the ALGO_MS line.
 inline double total_ms() {
   return order_ms + filter_ms + cgbuild_ms + search_cpu_ms + cpu_ms + gpu_ms;
 }
