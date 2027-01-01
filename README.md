@@ -1,6 +1,6 @@
 # R2Match
 
-The source code of the paper: Eliminating Redundant Computation in GPU-based Subgraph Matching. VLDB'27 under reivew.
+The source code of the paper: *R2Match: GPU-Efficient Subgraph Matching via Redundancy Reduction*. VLDB'27 under reivew.
 
 ## Build
 
